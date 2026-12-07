@@ -1,0 +1,380 @@
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const { Pool } = require('pg');
+const { z } = require('zod');
+
+if (!process.env.DATABASE_URL || !process.env.JWT_SECRET) {
+  console.error('DATABASE_URL and JWT_SECRET must be configured.');
+  process.exit(1);
+}
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+});
+const app = express();
+const PORT = process.env.PORT || 10000;
+app.set('trust proxy', 1);
+app.use(helmet());
+app.use(cors({ origin: true, credentials: true }));
+app.use(express.json({ limit: '1mb' }));
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
+app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
+
+const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const ref = prefix => prefix + '-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+const emailClean = value => String(value || '').trim().toLowerCase();
+const roles = (...allowed) => (req, res, next) => {
+  if (!req.user || !allowed.includes(req.user.role)) return res.status(403).json({ error: 'You do not have permission to perform this action.' });
+  next();
+};
+const auth = wrap(async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return res.status(401).json({ error: 'Sign in to continue.' });
+  try {
+    const payload = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+    const result = await pool.query('SELECT id,full_name,email,phone,role,is_active FROM users WHERE id=$1', [payload.sub]);
+    if (!result.rowCount || !result.rows[0].is_active) return res.status(401).json({ error: 'Your account is inactive.' });
+    req.user = result.rows[0];
+    next();
+  } catch (error) { return res.status(401).json({ error: 'Your session is invalid or has expired.' }); }
+});
+const audit = (actor, action, entity, id, metadata) => pool.query(
+  'INSERT INTO audit_logs(actor_id,action,entity_type,entity_id,metadata) VALUES($1,$2,$3,$4,$5)',
+  [actor, action, entity, String(id || ''), JSON.stringify(metadata || {})]
+);
+
+app.get('/api/health', wrap(async (req, res) => {
+  await pool.query('SELECT 1');
+  res.json({ status: 'ok', service: 'Litholi Global Spark Centre API', timestamp: new Date().toISOString() });
+}));
+app.get('/api/meta', wrap(async (req, res) => {
+  const q = await pool.query('SELECT COUNT(*)::int count FROM courses WHERE is_published=TRUE');
+  res.json({ institution: 'Litholi Global Spark Centre (Pty) Ltd', established: 2022, location: 'Kwa Sandile, Tozane, Engcobo, Eastern Cape, South Africa', publishedCourses: q.rows[0].count, version: '1.0.0' });
+}));
+
+app.post('/api/auth/register', wrap(async (req, res) => {
+  const parsed = z.object({ full_name: z.string().min(2).max(120), email: z.string().email(), password: z.string().min(10).max(128), phone: z.string().max(30).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Check your details. Passwords must contain at least 10 characters.', details: parsed.error.flatten() });
+  const data = parsed.data;
+  try {
+    const hash = await bcrypt.hash(data.password, 12);
+    const created = await pool.query("INSERT INTO users(full_name,email,phone,password_hash,role) VALUES($1,$2,$3,$4,'student') RETURNING id,full_name,email,phone,role", [data.full_name, emailClean(data.email), data.phone || null, hash]);
+    await pool.query('INSERT INTO student_profiles(user_id,student_number) VALUES($1,$2)', [created.rows[0].id, ref('LGS')]);
+    const token = jwt.sign({ sub: created.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '12h' });
+    res.status(201).json({ token, user: created.rows[0] });
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists.' });
+    throw error;
+  }
+}));
+app.post('/api/auth/login', wrap(async (req, res) => {
+  const parsed = z.object({ email: z.string().email(), password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email and password.' });
+  const q = await pool.query('SELECT id,full_name,email,phone,role,password_hash,is_active FROM users WHERE email=$1', [emailClean(parsed.data.email)]);
+  if (!q.rowCount || !q.rows[0].is_active || !(await bcrypt.compare(parsed.data.password, q.rows[0].password_hash))) return res.status(401).json({ error: 'Email or password is incorrect.' });
+  const user = q.rows[0]; delete user.password_hash; delete user.is_active;
+  res.json({ token: jwt.sign({ sub: user.id }, process.env.JWT_SECRET, { expiresIn: '12h' }), user });
+}));
+app.get('/api/auth/me', auth, wrap(async (req, res) => {
+  const p = await pool.query('SELECT * FROM student_profiles WHERE user_id=$1', [req.user.id]);
+  res.json({ user: req.user, profile: p.rows[0] || null });
+}));
+
+app.get('/api/courses', wrap(async (req, res) => {
+  const q = await pool.query(
+    "SELECT c.*,cc.name category FROM courses c LEFT JOIN course_categories cc ON cc.id=c.category_id WHERE c.is_published=TRUE AND ($1::text IS NULL OR cc.name=$1) AND ($2::text IS NULL OR c.title ILIKE '%'||$2||'%' OR c.description ILIKE '%'||$2||'%') ORDER BY cc.name,c.title",
+    [req.query.category || null, req.query.q || null]
+  );
+  res.json({ courses: q.rows });
+}));
+app.get('/api/courses/:id', wrap(async (req, res) => {
+  const q = await pool.query('SELECT c.*,cc.name category FROM courses c LEFT JOIN course_categories cc ON cc.id=c.category_id WHERE c.id=$1 AND c.is_published=TRUE', [req.params.id]);
+  if (!q.rowCount) return res.status(404).json({ error: 'Course not found.' });
+  res.json({ course: q.rows[0] });
+}));
+app.post('/api/admissions/apply', wrap(async (req, res) => {
+  const parsed = z.object({ applicant_name: z.string().min(2).max(120), email: z.string().email(), phone: z.string().min(7).max(30), course_id: z.coerce.number().int().positive().optional(), education_level: z.string().max(100).optional(), province: z.string().max(100).optional(), message: z.string().max(2000).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Please review the required application details.', details: parsed.error.flatten() });
+  const d = parsed.data;
+  if (d.course_id) {
+    const course = await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE', [d.course_id]);
+    if (!course.rowCount) return res.status(400).json({ error: 'The selected programme is not available.' });
+  }
+  const q = await pool.query(
+    'INSERT INTO admissions_applications(reference,applicant_name,email,phone,course_id,education_level,province,message) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING reference,status,created_at',
+    [ref('ADM'), d.applicant_name, emailClean(d.email), d.phone, d.course_id || null, d.education_level || null, d.province || 'Eastern Cape', d.message || null]
+  );
+  res.status(201).json({ message: 'Application received. Keep your reference number for enquiries.', application: q.rows[0] });
+}));
+
+app.get('/api/bursaries', wrap(async (req, res) => {
+  const q = await pool.query("SELECT b.*,p.name provider_name FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.status='open' AND (b.closes_at IS NULL OR b.closes_at>=CURRENT_DATE) ORDER BY b.closes_at NULLS LAST,b.created_at DESC");
+  res.json({ bursaries: q.rows });
+}));
+app.get('/api/bursaries/:id', wrap(async (req, res) => {
+  const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.id=$1 AND b.status='open'", [req.params.id]);
+  if (!q.rowCount) return res.status(404).json({ error: 'This bursary is not currently open.' });
+  res.json({ bursary: q.rows[0] });
+}));
+app.post('/api/bursaries/:id/apply', auth, roles('student'), wrap(async (req, res) => {
+  const b = await pool.query("SELECT id FROM bursaries WHERE id=$1 AND status='open' AND (closes_at IS NULL OR closes_at>=CURRENT_DATE)", [req.params.id]);
+  if (!b.rowCount) return res.status(404).json({ error: 'This bursary is not accepting applications.' });
+  const parsed = z.object({ motivation: z.string().min(50).max(4000), household_income_band: z.string().max(100).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Provide a motivation of at least 50 characters.' });
+  try {
+    const q = await pool.query('INSERT INTO bursary_applications(reference,bursary_id,student_id,motivation,household_income_band) VALUES($1,$2,$3,$4,$5) RETURNING reference,status,created_at', [ref('BUR'), req.params.id, req.user.id, parsed.data.motivation, parsed.data.household_income_band || null]);
+    res.status(201).json({ application: q.rows[0] });
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'You have already applied for this bursary.' });
+    throw error;
+  }
+}));
+
+app.get('/api/student/dashboard', auth, roles('student'), wrap(async (req, res) => {
+  const id = req.user.id;
+  const [profile, enrolments, admissions, bursaries, certificates, attendance, assessments, learning, invoices] = await Promise.all([
+    pool.query('SELECT * FROM student_profiles WHERE user_id=$1', [id]),
+    pool.query('SELECT e.*,c.title course_title,c.code FROM enrolments e JOIN courses c ON c.id=e.course_id WHERE e.student_id=$1 ORDER BY e.created_at DESC', [id]),
+    pool.query('SELECT reference,status,created_at FROM admissions_applications WHERE email=$1 ORDER BY created_at DESC', [req.user.email]),
+    pool.query('SELECT ba.reference,ba.status,ba.created_at,b.title bursary_title FROM bursary_applications ba JOIN bursaries b ON b.id=ba.bursary_id WHERE ba.student_id=$1 ORDER BY ba.created_at DESC', [id]),
+    pool.query('SELECT ce.certificate_number,ce.verification_code,ce.issue_date,ce.status,c.title course_title FROM certificates ce JOIN courses c ON c.id=ce.course_id WHERE ce.student_id=$1', [id]),
+    pool.query('SELECT ar.status,COUNT(*)::int count FROM attendance_records ar WHERE ar.student_id=$1 GROUP BY ar.status', [id]),
+    pool.query('SELECT a.title assessment_title,ar.mark,ar.status,a.max_mark FROM assessment_results ar JOIN assessments a ON a.id=ar.assessment_id WHERE ar.student_id=$1 ORDER BY ar.updated_at DESC', [id]),
+    pool.query("SELECT COUNT(*)::int total,COUNT(*) FILTER(WHERE mp.status='completed')::int completed FROM module_progress mp WHERE mp.student_id=$1", [id]),
+    pool.query("SELECT i.*,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id=i.id AND p.status='recorded'),0) paid FROM invoices i WHERE i.student_id=$1 ORDER BY i.created_at DESC", [id])
+  ]);
+  res.json({ profile: profile.rows[0] || null, enrolments: enrolments.rows, admissions: admissions.rows, bursaryApplications: bursaries.rows, certificates: certificates.rows, attendance: attendance.rows, assessments: assessments.rows, learning: learning.rows[0], invoices: invoices.rows });
+}));
+app.patch('/api/student/profile', auth, wrap(async (req, res) => {
+  const parsed = z.object({ phone: z.string().max(30).optional(), id_number: z.string().max(30).optional(), date_of_birth: z.string().optional(), gender: z.string().max(40).optional(), address: z.string().max(300).optional(), province: z.string().max(100).optional(), highest_qualification: z.string().max(150).optional(), emergency_contact: z.string().max(150).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid profile details.' });
+  const d = parsed.data;
+  await pool.query('UPDATE users SET phone=COALESCE($2,phone),updated_at=NOW() WHERE id=$1', [req.user.id, d.phone || null]);
+  await pool.query("INSERT INTO student_profiles(user_id,id_number,date_of_birth,gender,address,province,highest_qualification,emergency_contact,profile_complete) VALUES($1,$2,$3,$4,$5,$6,$7,$8,TRUE) ON CONFLICT(user_id) DO UPDATE SET id_number=COALESCE(EXCLUDED.id_number,student_profiles.id_number),date_of_birth=COALESCE(EXCLUDED.date_of_birth,student_profiles.date_of_birth),gender=COALESCE(EXCLUDED.gender,student_profiles.gender),address=COALESCE(EXCLUDED.address,student_profiles.address),province=COALESCE(EXCLUDED.province,student_profiles.province),highest_qualification=COALESCE(EXCLUDED.highest_qualification,student_profiles.highest_qualification),emergency_contact=COALESCE(EXCLUDED.emergency_contact,student_profiles.emergency_contact),profile_complete=TRUE", [req.user.id, d.id_number || null, d.date_of_birth || null, d.gender || null, d.address || null, d.province || null, d.highest_qualification || null, d.emergency_contact || null]);
+  res.json({ message: 'Profile updated.' });
+}));
+app.get('/api/student/learning', auth, roles('student'), wrap(async (req, res) => {
+  const q = await pool.query("SELECT lm.*,c.title course_title,COALESCE(mp.status,'not_started') status,mp.completed_at FROM enrolments e JOIN learning_modules lm ON lm.course_id=e.course_id JOIN courses c ON c.id=e.course_id LEFT JOIN module_progress mp ON mp.module_id=lm.id AND mp.student_id=e.student_id WHERE e.student_id=$1 ORDER BY c.title,lm.sequence_no", [req.user.id]);
+  res.json({ modules: q.rows });
+}));
+app.patch('/api/student/learning/:moduleId', auth, roles('student'), wrap(async (req, res) => {
+  const status = ['in_progress','completed'].includes(req.body.status) ? req.body.status : 'in_progress';
+  const allowed = await pool.query('SELECT lm.id FROM learning_modules lm JOIN enrolments e ON e.course_id=lm.course_id WHERE lm.id=$1 AND e.student_id=$2', [req.params.moduleId, req.user.id]);
+  if (!allowed.rowCount) return res.status(403).json({ error: 'This module is not part of your enrolment.' });
+  await pool.query("INSERT INTO module_progress(student_id,module_id,status,completed_at) VALUES($1,$2,$3,CASE WHEN $3='completed' THEN NOW() END) ON CONFLICT(student_id,module_id) DO UPDATE SET status=EXCLUDED.status,completed_at=EXCLUDED.completed_at", [req.user.id, req.params.moduleId, status]);
+  res.json({ message: 'Learning progress saved.' });
+}));
+app.get('/api/certificates/verify/:code', wrap(async (req, res) => {
+  const q = await pool.query('SELECT ce.certificate_number,ce.issue_date,ce.expiry_date,ce.result,ce.status,u.full_name,c.title course_title FROM certificates ce JOIN users u ON u.id=ce.student_id JOIN courses c ON c.id=ce.course_id WHERE ce.verification_code=$1', [req.params.code]);
+  if (!q.rowCount) return res.status(404).json({ valid: false, message: 'No certificate matches this verification code.' });
+  const c = q.rows[0];
+  res.json({ valid: c.status === 'issued' && (!c.expiry_date || new Date(c.expiry_date) >= new Date()), certificate: c });
+}));
+
+app.get('/api/jobs', wrap(async (req, res) => {
+  const q = await pool.query("SELECT id,title,organisation,location,description,requirements,closing_date,external_url FROM job_opportunities WHERE status='published' AND (closing_date IS NULL OR closing_date>=CURRENT_DATE) ORDER BY created_at DESC");
+  res.json({ jobs: q.rows });
+}));
+app.post('/api/jobs/:id/apply', auth, roles('student'), wrap(async (req, res) => {
+  try {
+    const q = await pool.query("INSERT INTO job_applications(job_id,student_id,cover_note) SELECT id,$2,$3 FROM job_opportunities WHERE id=$1 AND status='published' RETURNING id,status,created_at", [req.params.id, req.user.id, String(req.body.cover_note || '').slice(0, 3000)]);
+    if (!q.rowCount) return res.status(404).json({ error: 'Opportunity not found.' });
+    res.status(201).json({ application: q.rows[0] });
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'You have already applied.' });
+    throw error;
+  }
+}));
+
+app.get('/api/admin/overview', auth, roles('administrator','finance'), wrap(async (req, res) => {
+  const [users,courses,admissions,bursaries,openBursaries,enrolments,payments] = await Promise.all([
+    pool.query('SELECT role,COUNT(*)::int count FROM users GROUP BY role'),
+    pool.query('SELECT COUNT(*)::int count FROM courses'),
+    pool.query('SELECT status,COUNT(*)::int count FROM admissions_applications GROUP BY status'),
+    pool.query('SELECT status,COUNT(*)::int count FROM bursary_applications GROUP BY status'),
+    pool.query("SELECT COUNT(*)::int count FROM bursaries WHERE status='open' AND (closes_at IS NULL OR closes_at>=CURRENT_DATE)"),
+    pool.query('SELECT status,COUNT(*)::int count FROM enrolments GROUP BY status'),
+    pool.query("SELECT COALESCE(SUM(amount),0)::numeric(14,2) amount FROM payments WHERE status='recorded'")
+  ]);
+  res.json({ users: users.rows, courses: courses.rows[0].count, admissions: admissions.rows, bursaryApplications: bursaries.rows, openBursaries: openBursaries.rows[0].count, enrolments: enrolments.rows, recordedPayments: payments.rows[0].amount });
+}));
+app.get('/api/admin/users', auth, roles('administrator'), wrap(async (req, res) => {
+  const q = await pool.query('SELECT id,full_name,email,phone,role,is_active,created_at FROM users ORDER BY created_at DESC LIMIT 500');
+  res.json({ users: q.rows });
+}));
+app.patch('/api/admin/users/:id', auth, roles('administrator'), wrap(async (req, res) => {
+  const parsed = z.object({ role: z.enum(['student','facilitator','assessor','administrator','finance','employer']).optional(), is_active: z.boolean().optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid account change.' });
+  if (parsed.data.role !== undefined) await pool.query('UPDATE users SET role=$2,updated_at=NOW() WHERE id=$1', [req.params.id, parsed.data.role]);
+  if (parsed.data.is_active !== undefined) await pool.query('UPDATE users SET is_active=$2,updated_at=NOW() WHERE id=$1', [req.params.id, parsed.data.is_active]);
+  await audit(req.user.id, 'user.updated', 'user', req.params.id, parsed.data);
+  res.json({ message: 'User updated.' });
+}));
+app.get('/api/admin/admissions', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+  const q = await pool.query('SELECT a.*,c.title course_title FROM admissions_applications a LEFT JOIN courses c ON c.id=a.course_id ORDER BY a.created_at DESC LIMIT 1000');
+  res.json({ applications: q.rows });
+}));
+app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+  const allowed = ['under_review','shortlisted','accepted','waitlisted','declined','enrolled'];
+  if (!allowed.includes(req.body.status)) return res.status(400).json({ error: 'Invalid application status.' });
+  const q = await pool.query('UPDATE admissions_applications SET status=$2,reviewer_notes=$3,reviewed_by=$4,updated_at=NOW() WHERE id=$1 RETURNING *', [req.params.id, req.body.status, req.body.reviewer_notes || null, req.user.id]);
+  if (!q.rowCount) return res.status(404).json({ error: 'Application not found.' });
+  await audit(req.user.id, 'admission.reviewed', 'admission', req.params.id, { status: req.body.status });
+  res.json({ application: q.rows[0] });
+}));
+app.post('/api/admin/enrolments', auth, roles('administrator'), wrap(async (req, res) => {
+  const parsed = z.object({ student_id: z.coerce.number().int().positive(), course_id: z.coerce.number().int().positive(), cohort: z.string().max(100).optional(), start_date: z.string().optional(), expected_end_date: z.string().optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid enrolment.' });
+  const d = parsed.data;
+  const q = await pool.query('INSERT INTO enrolments(student_id,course_id,cohort,start_date,expected_end_date) VALUES($1,$2,$3,$4,$5) RETURNING *', [d.student_id,d.course_id,d.cohort || null,d.start_date || null,d.expected_end_date || null]);
+  await audit(req.user.id, 'enrolment.created', 'enrolment', q.rows[0].id);
+  res.status(201).json({ enrolment: q.rows[0] });
+}));
+app.get('/api/admin/courses', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+  const q = await pool.query('SELECT c.*,cc.name category FROM courses c LEFT JOIN course_categories cc ON cc.id=c.category_id ORDER BY cc.name,c.title');
+  res.json({ courses: q.rows });
+}));
+app.post('/api/admin/courses', auth, roles('administrator'), wrap(async (req, res) => {
+  const parsed = z.object({ code:z.string().min(3).max(30),title:z.string().min(3),category:z.string().min(2),description:z.string().min(20),outcomes:z.array(z.string()).optional(),entry_requirements:z.string().optional(),duration:z.string().optional(),indicative_fee:z.coerce.number().nonnegative().optional(),accreditation_status:z.string().optional(),accrediting_body:z.string().optional(),is_published:z.boolean().optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:'Invalid course details.',details:parsed.error.flatten() });
+  const d=parsed.data;
+  const cat=await pool.query('INSERT INTO course_categories(name) VALUES($1) ON CONFLICT(name) DO UPDATE SET name=EXCLUDED.name RETURNING id',[d.category]);
+  const q=await pool.query('INSERT INTO courses(code,title,category_id,description,outcomes,entry_requirements,duration,indicative_fee,accreditation_status,accrediting_body,is_published) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *',[d.code,d.title,cat.rows[0].id,d.description,d.outcomes||[],d.entry_requirements||null,d.duration||null,d.indicative_fee??null,d.accreditation_status||'Not yet confirmed',d.accrediting_body||null,d.is_published??false]);
+  await audit(req.user.id,'course.created','course',q.rows[0].id);
+  res.status(201).json({course:q.rows[0]});
+}));
+app.get('/api/admin/bursaries', auth, roles('administrator','finance'), wrap(async (req,res) => {
+  const q=await pool.query('SELECT b.*,p.name provider_name FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id ORDER BY b.created_at DESC');
+  res.json({bursaries:q.rows});
+}));
+app.post('/api/admin/bursaries', auth, roles('administrator'), wrap(async (req,res) => {
+  const parsed=z.object({title:z.string().min(3),description:z.string().min(20),provider_name:z.string().optional(),eligibility:z.array(z.string()).optional(),supported_fields:z.array(z.string()).optional(),coverage:z.array(z.string()).optional(),funding_value:z.string().optional(),study_level:z.array(z.string()).optional(),province:z.array(z.string()).optional(),opens_at:z.string().optional(),closes_at:z.string().optional(),external_url:z.string().url().optional(),application_instructions:z.string().optional(),status:z.enum(['draft','open','closed']).default('draft')}).safeParse(req.body);
+  if(!parsed.success)return res.status(400).json({error:'Invalid bursary details.',details:parsed.error.flatten()});
+  const d=parsed.data;
+  let provider=null;
+  if(d.provider_name)provider=await pool.query('INSERT INTO bursary_providers(name) VALUES($1) ON CONFLICT(name) DO UPDATE SET name=EXCLUDED.name RETURNING id',[d.provider_name]);
+  const q=await pool.query("INSERT INTO bursaries(provider_id,title,description,eligibility,supported_fields,coverage,funding_value,study_level,province,opens_at,closes_at,external_url,application_instructions,status,verified_at,verified_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $14='open' THEN NOW() END,CASE WHEN $14='open' THEN $15 END) RETURNING *",[provider?provider.rows[0].id:null,d.title,d.description,d.eligibility||[],d.supported_fields||[],d.coverage||[],d.funding_value||null,d.study_level||[],d.province||[],d.opens_at||null,d.closes_at||null,d.external_url||null,d.application_instructions||null,d.status,req.user.id]);
+  await audit(req.user.id,'bursary.created','bursary',q.rows[0].id);
+  res.status(201).json({bursary:q.rows[0]});
+}));
+app.patch('/api/admin/bursaries/:id', auth, roles('administrator'), wrap(async (req,res) => {
+  if(!['draft','open','closed','awarded'].includes(req.body.status))return res.status(400).json({error:'Invalid bursary status.'});
+  const q=await pool.query("UPDATE bursaries SET status=$2,verified_at=CASE WHEN $2='open' THEN NOW() ELSE verified_at END,verified_by=CASE WHEN $2='open' THEN $3 ELSE verified_by END,updated_at=NOW() WHERE id=$1 RETURNING *",[req.params.id,req.body.status,req.user.id]);
+  if(!q.rowCount)return res.status(404).json({error:'Bursary not found.'});
+  await audit(req.user.id,'bursary.status_changed','bursary',req.params.id,{status:req.body.status});
+  res.json({bursary:q.rows[0]});
+}));
+app.get('/api/admin/bursary-applications', auth, roles('administrator','finance'), wrap(async (req,res) => {
+  const q=await pool.query('SELECT ba.*,b.title bursary_title,u.full_name student_name,u.email FROM bursary_applications ba JOIN bursaries b ON b.id=ba.bursary_id JOIN users u ON u.id=ba.student_id ORDER BY ba.created_at DESC');
+  res.json({applications:q.rows});
+}));
+app.patch('/api/admin/bursary-applications/:id', auth, roles('administrator'), wrap(async (req,res) => {
+  if(!['screening','shortlisted','approved','declined','waitlisted'].includes(req.body.status))return res.status(400).json({error:'Invalid review status.'});
+  const q=await pool.query('UPDATE bursary_applications SET status=$2,reviewer_notes=$3,updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,req.body.status,req.body.reviewer_notes||null]);
+  if(!q.rowCount)return res.status(404).json({error:'Application not found.'});
+  await audit(req.user.id,'bursary_application.reviewed','bursary_application',req.params.id,{status:req.body.status});
+  res.json({application:q.rows[0]});
+}));
+
+app.post('/api/admin/attendance/sessions', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
+  const p=z.object({course_id:z.coerce.number().int().positive(),session_date:z.string(),cohort:z.string().optional(),topic:z.string().optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid session details.'});
+  const d=p.data;
+  const q=await pool.query('INSERT INTO attendance_sessions(course_id,session_date,cohort,topic,facilitator_id) VALUES($1,$2,$3,$4,$5) RETURNING *',[d.course_id,d.session_date,d.cohort||null,d.topic||null,req.user.id]);
+  res.status(201).json({session:q.rows[0]});
+}));
+app.post('/api/admin/attendance/sessions/:id/records', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
+  if(!Array.isArray(req.body.records)||!req.body.records.length||req.body.records.length>200)return res.status(400).json({error:'Provide up to 200 attendance records.'});
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for(const record of req.body.records) {
+      if(!['present','absent','late','excused'].includes(record.status))throw new Error('Invalid attendance status.');
+      await client.query('INSERT INTO attendance_records(session_id,student_id,status,notes) VALUES($1,$2,$3,$4) ON CONFLICT(session_id,student_id) DO UPDATE SET status=EXCLUDED.status,notes=EXCLUDED.notes',[req.params.id,record.student_id,record.status,record.notes||null]);
+    }
+    await client.query('COMMIT');
+    res.json({message:'Attendance saved.',count:req.body.records.length});
+  } catch(error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+}));
+app.get('/api/admin/attendance/sessions', auth, roles('administrator','facilitator'), wrap(async(req,res)=>{
+  const q=await pool.query('SELECT s.*,c.title course_title,COUNT(ar.id)::int recorded FROM attendance_sessions s JOIN courses c ON c.id=s.course_id LEFT JOIN attendance_records ar ON ar.session_id=s.id GROUP BY s.id,c.title ORDER BY s.session_date DESC');
+  res.json({sessions:q.rows});
+}));
+app.post('/api/admin/assessments', auth, roles('administrator','assessor'), wrap(async(req,res)=>{
+  const p=z.object({course_id:z.coerce.number().int().positive(),title:z.string().min(3),description:z.string().optional(),due_date:z.string().optional(),max_mark:z.coerce.number().positive().default(100)}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid assessment details.'});
+  const d=p.data;
+  const q=await pool.query('INSERT INTO assessments(course_id,title,description,due_date,assessor_id,max_mark) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[d.course_id,d.title,d.description||null,d.due_date||null,req.user.id,d.max_mark]);
+  res.status(201).json({assessment:q.rows[0]});
+}));
+app.post('/api/admin/assessments/:id/results', auth, roles('administrator','assessor'), wrap(async(req,res)=>{
+  const p=z.object({student_id:z.coerce.number().int().positive(),mark:z.coerce.number().nonnegative(),feedback:z.string().max(4000).optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid assessment result.'});
+  const a=await pool.query('SELECT max_mark FROM assessments WHERE id=$1',[req.params.id]);
+  if(!a.rowCount||p.data.mark>Number(a.rows[0].max_mark))return res.status(400).json({error:'Assessment not found or mark exceeds maximum.'});
+  const q=await pool.query("INSERT INTO assessment_results(assessment_id,student_id,mark,feedback,status,marked_by) VALUES($1,$2,$3,$4,'marked',$5) ON CONFLICT(assessment_id,student_id) DO UPDATE SET mark=EXCLUDED.mark,feedback=EXCLUDED.feedback,status='marked',marked_by=EXCLUDED.marked_by,updated_at=NOW() RETURNING *",[req.params.id,p.data.student_id,p.data.mark,p.data.feedback||null,req.user.id]);
+  res.json({result:q.rows[0]});
+}));
+app.get('/api/admin/assessments', auth, roles('administrator','assessor','facilitator'), wrap(async(req,res)=>{
+  const q=await pool.query('SELECT a.*,c.title course_title FROM assessments a JOIN courses c ON c.id=a.course_id ORDER BY a.created_at DESC');
+  res.json({assessments:q.rows});
+}));
+app.post('/api/admin/certificates', auth, roles('administrator'), wrap(async(req,res)=>{
+  const p=z.object({student_id:z.coerce.number().int().positive(),course_id:z.coerce.number().int().positive(),result:z.string().optional(),expiry_date:z.string().optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid certificate details.'});
+  const number=ref('LGS-CERT'),code=crypto.randomBytes(18).toString('hex');
+  const q=await pool.query('INSERT INTO certificates(certificate_number,verification_code,student_id,course_id,result,expiry_date) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[number,code,p.data.student_id,p.data.course_id,p.data.result||null,p.data.expiry_date||null]);
+  await audit(req.user.id,'certificate.issued','certificate',q.rows[0].id);
+  res.status(201).json({certificate:q.rows[0],verificationUrl:(process.env.PUBLIC_APP_URL||'')+'/verify/'+code});
+}));
+app.get('/api/admin/invoices', auth, roles('administrator','finance'), wrap(async(req,res)=>{
+  const q=await pool.query('SELECT i.*,u.full_name student_name,u.email FROM invoices i JOIN users u ON u.id=i.student_id ORDER BY i.created_at DESC');
+  res.json({invoices:q.rows});
+}));
+app.post('/api/admin/invoices', auth, roles('administrator','finance'), wrap(async(req,res)=>{
+  const p=z.object({student_id:z.coerce.number().int().positive(),description:z.string().min(3),amount:z.coerce.number().positive(),due_date:z.string().optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid invoice details.'});
+  const q=await pool.query('INSERT INTO invoices(invoice_number,student_id,description,amount,due_date) VALUES($1,$2,$3,$4,$5) RETURNING *',[ref('INV'),p.data.student_id,p.data.description,p.data.amount,p.data.due_date||null]);
+  res.status(201).json({invoice:q.rows[0]});
+}));
+app.post('/api/admin/invoices/:id/payments', auth, roles('administrator','finance'), wrap(async(req,res)=>{
+  const p=z.object({amount:z.coerce.number().positive(),method:z.string().max(60).optional(),provider_reference:z.string().max(120).optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid payment record.'});
+  const q=await pool.query('INSERT INTO payments(invoice_id,amount,method,provider_reference,recorded_by) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.params.id,p.data.amount,p.data.method||null,p.data.provider_reference||null,req.user.id]);
+  const sum=await pool.query("SELECT COALESCE(SUM(amount),0) paid FROM payments WHERE invoice_id=$1 AND status='recorded'",[req.params.id]);
+  const inv=await pool.query('SELECT amount FROM invoices WHERE id=$1',[req.params.id]);
+  if(inv.rowCount)await pool.query("UPDATE invoices SET status=CASE WHEN $2 >= amount THEN 'paid' ELSE 'part_paid' END WHERE id=$1",[req.params.id,sum.rows[0].paid]);
+  res.status(201).json({payment:q.rows[0]});
+}));
+app.post('/api/admin/announcements', auth, roles('administrator'), wrap(async(req,res)=>{
+  const p=z.object({title:z.string().min(3),body:z.string().min(5),audience:z.string().default('all'),published:z.boolean().default(false)}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid announcement.'});
+  const q=await pool.query('INSERT INTO announcements(title,body,audience,published,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *',[p.data.title,p.data.body,p.data.audience,p.data.published,req.user.id]);
+  res.status(201).json({announcement:q.rows[0]});
+}));
+app.get('/api/announcements', auth, wrap(async(req,res)=>{
+  const q=await pool.query("SELECT title,body,created_at FROM announcements WHERE published=TRUE AND (audience='all' OR audience=$1) ORDER BY created_at DESC LIMIT 50",[req.user.role]);
+  res.json({announcements:q.rows});
+}));
+
+app.use((req,res)=>res.status(404).json({error:'API endpoint not found.'}));
+app.use((error,req,res,next)=>{
+  console.error(error);
+  if(res.headersSent)return next(error);
+  res.status(500).json({error:'An unexpected server error occurred.'});
+});
+(async()=>{
+  try {
+    await pool.query('SELECT 1');
+    app.listen(PORT,'0.0.0.0',()=>console.log('Litholi API listening on '+PORT));
+  } catch(error) { console.error('API startup failed:',error); process.exit(1); }
+})();
