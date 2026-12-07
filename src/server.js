@@ -24,7 +24,8 @@ const app = express();
 const PORT = process.env.PORT || 10000;
 app.set('trust proxy', 1);
 app.use(helmet());
-app.use(cors({ origin: true, credentials: true }));
+const allowedOrigins = (process.env.CORS_ORIGIN || '').split(',').map(value => value.trim()).filter(Boolean);
+app.use(cors({ origin: (origin, callback) => { if (!origin || !allowedOrigins.length || allowedOrigins.includes(origin)) return callback(null, true); return callback(new Error('Origin is not allowed by CORS.')); }, credentials: true }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
@@ -195,6 +196,38 @@ app.post('/api/jobs/:id/apply', auth, roles('student'), wrap(async (req, res) =>
   }
 }));
 
+app.post('/api/employer/jobs', auth, roles('employer'), wrap(async (req,res) => {
+  const p=z.object({title:z.string().min(3),organisation:z.string().min(2),location:z.string().optional(),description:z.string().min(20),requirements:z.string().optional(),closing_date:z.string().optional(),external_url:z.string().url().optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Invalid vacancy details.'});
+  const d=p.data;
+  const q=await pool.query("INSERT INTO job_opportunities(employer_id,title,organisation,location,description,requirements,closing_date,external_url,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'draft') RETURNING *",[req.user.id,d.title,d.organisation,d.location||null,d.description,d.requirements||null,d.closing_date||null,d.external_url||null]);
+  await audit(req.user.id,'job.created','job',q.rows[0].id);
+  res.status(201).json({job:q.rows[0]});
+}));
+app.get('/api/employer/jobs', auth, roles('employer'), wrap(async (req,res) => {
+  const q=await pool.query('SELECT * FROM job_opportunities WHERE employer_id=$1 ORDER BY created_at DESC',[req.user.id]);
+  res.json({jobs:q.rows});
+}));
+app.get('/api/employer/applications', auth, roles('employer'), wrap(async (req,res) => {
+  const q=await pool.query('SELECT ja.*,j.title job_title,u.full_name student_name,u.email student_email FROM job_applications ja JOIN job_opportunities j ON j.id=ja.job_id JOIN users u ON u.id=ja.student_id WHERE j.employer_id=$1 ORDER BY ja.created_at DESC',[req.user.id]);
+  res.json({applications:q.rows});
+}));
+app.patch('/api/employer/applications/:id', auth, roles('employer'), wrap(async (req,res) => {
+  const status=['reviewing','shortlisted','interview','offered','declined'].includes(req.body.status)?req.body.status:null;
+  if(!status)return res.status(400).json({error:'Invalid application status.'});
+  const q=await pool.query('UPDATE job_applications ja SET status=$2 FROM job_opportunities j WHERE ja.id=$1 AND j.id=ja.job_id AND j.employer_id=$3 RETURNING ja.*',[req.params.id,status,req.user.id]);
+  if(!q.rowCount)return res.status(404).json({error:'Application not found.'});
+  res.json({application:q.rows[0]});
+}));
+app.get('/api/admin/jobs', auth, roles('administrator'), wrap(async (req,res) => {
+  const q=await pool.query('SELECT j.*,u.email employer_email FROM job_opportunities j LEFT JOIN users u ON u.id=j.employer_id ORDER BY j.created_at DESC');
+  res.json({jobs:q.rows});
+}));
+app.post('/api/admin/jobs/:id/publish', auth, roles('administrator'), wrap(async (req,res) => {
+  const q=await pool.query("UPDATE job_opportunities SET status='published' WHERE id=$1 RETURNING *",[req.params.id]);
+  if(!q.rowCount)return res.status(404).json({error:'Job opportunity not found.'});
+  res.json({job:q.rows[0]});
+}));
 app.get('/api/admin/overview', auth, roles('administrator','finance'), wrap(async (req, res) => {
   const [users,courses,admissions,bursaries,openBursaries,enrolments,payments] = await Promise.all([
     pool.query('SELECT role,COUNT(*)::int count FROM users GROUP BY role'),
