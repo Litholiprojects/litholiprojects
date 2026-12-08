@@ -4,7 +4,8 @@ Institutional API and PostgreSQL data model for Litholi Global Spark Centre (Pty
 
 ## Core capabilities
 
-- Learner registration with a full profile, generated student number and linked admissions reference created in one database transaction.
+- Learner registration with a full profile, generated student number, linked admissions reference and compulsory R250 application-fee invoice created in one database transaction.
+- Every new programme application receives its own R250 invoice and remains awaiting payment until the finance team records the fee as paid; only then can admissions review begin.
 - Secure sign-in, password hashing, JWT sessions and role-based access.
 - 40 seeded programme outlines across nine learning divisions.
 - Public programme catalogue, search and application submission.
@@ -50,7 +51,7 @@ Use the one-time setup flow exposed by the frontend. The service's `ADMIN_BOOTST
 - Course outlines are not accredited qualifications by default. Accreditation is recorded as “Not yet confirmed” until the specific programme and provider approvals are verified.
 - Provider registration/accreditation processes with QCTO, relevant SETAs and CHIETA must be described as in progress until approval is formally granted.
 - Bursary opportunities must be verified with the funding provider, official route, eligibility, coverage and closing date before publication.
-- Payment records in this release are manual administrative records; no payment processor is connected.
+- Application-fee invoices are generated automatically. Payments are recorded manually by authorised finance/administrator users; no online payment processor is connected. Registration fees and tuition fees remain separate charges.
 - Certificate records and the verification API are implemented. Branded PDF generation and QR image rendering remain a subsequent integration.
 - Learner document storage, secure document review, password recovery, verified email delivery and external SMS notifications remain additional production integrations.
 - The system must undergo security and POPIA review, role-permission checks, backup/restore testing and full end-to-end learner journey testing before processing real personal records at scale.

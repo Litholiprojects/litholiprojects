@@ -32,6 +32,7 @@ app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, stan
 
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const ref = prefix => prefix + '-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+const APPLICATION_FEE = 250;
 const emailClean = value => String(value || '').trim().toLowerCase();
 const roles = (...allowed) => (req, res, next) => {
   if (!req.user || !allowed.includes(req.user.role)) return res.status(403).json({ error: 'You do not have permission to perform this action.' });
@@ -75,9 +76,9 @@ app.post('/api/auth/register', wrap(async (req, res) => {
     previous_training: z.string().max(1500).optional(), support_needs: z.string().max(1000).optional(),
     course_id: z.coerce.number().int().positive(), motivation: z.string().max(2000).optional(),
     funding_required: z.boolean().default(false), funding_notes: z.string().max(1000).optional(),
-    privacy_consent: z.literal(true)
+    application_fee_acknowledged: z.literal(true), privacy_consent: z.literal(true)
   }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Complete all required learner details, select a programme and accept the privacy notice.', details: parsed.error.flatten() });
+  if (!parsed.success) return res.status(400).json({ error: 'Complete all required learner details, select a programme, acknowledge the compulsory R250 application fee and accept the privacy notice.', details: parsed.error.flatten() });
   const d = parsed.data;
   const course = await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE', [d.course_id]);
   if (!course.rowCount) return res.status(400).json({ error: 'The selected programme is not available.' });
@@ -90,12 +91,13 @@ app.post('/api/auth/register', wrap(async (req, res) => {
     await client.query('INSERT INTO student_profiles(user_id,student_number,id_number,date_of_birth,gender,address,province,municipality,nationality,highest_qualification,employment_status,emergency_contact,emergency_contact_name,emergency_contact_phone,previous_training,support_needs,profile_complete,privacy_consent_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,TRUE,NOW())',
       [created.rows[0].id,studentNumber,d.id_number||null,d.date_of_birth||null,d.gender||null,d.address,d.province,d.municipality,d.nationality||'South African',d.highest_qualification,d.employment_status||null,d.emergency_contact_phone||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.support_needs||null]);
     const applicationReference = ref('ADM');
-    const application = await client.query('INSERT INTO admissions_applications(reference,student_id,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,gender,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW(),$21) RETURNING reference,status,created_at',
+    const application = await client.query("INSERT INTO admissions_applications(reference,student_id,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,gender,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW(),$21,'awaiting_application_fee') RETURNING id,reference,status,created_at",
       [applicationReference,created.rows[0].id,d.full_name,emailClean(d.email),d.phone,d.course_id,d.highest_qualification,d.province,d.motivation||null,d.date_of_birth||null,d.id_number||null,d.gender||null,d.address,d.municipality,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
+    const applicationFeeInvoice = await client.query('INSERT INTO invoices(invoice_number,student_id,admission_application_id,description,amount) VALUES($1,$2,$3,$4,$5) RETURNING invoice_number,description,amount,currency,status,created_at', [ref('INV'),created.rows[0].id,application.rows[0].id,'Compulsory application fee for '+applicationReference,APPLICATION_FEE]);
     await client.query('COMMIT');
-    await audit(created.rows[0].id,'student.registered','student',created.rows[0].id,{application_reference:applicationReference});
+    await audit(created.rows[0].id,'student.registered','student',created.rows[0].id,{application_reference:applicationReference,application_fee_invoice:applicationFeeInvoice.rows[0].invoice_number,application_fee_amount:APPLICATION_FEE});
     const token = jwt.sign({ sub: created.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '12h' });
-    res.status(201).json({ token, user: { ...created.rows[0], student_number: studentNumber }, application: application.rows[0] });
+    res.status(201).json({ token, user: { ...created.rows[0], student_number: studentNumber }, application: application.rows[0], application_fee_invoice: applicationFeeInvoice.rows[0] });
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists.' });
@@ -175,21 +177,31 @@ app.get('/api/courses/:id', wrap(async (req, res) => {
 app.post('/api/admissions/apply', wrap(async (req, res) => {
   const parsed = z.object({
     applicant_name:z.string().min(2).max(120), email:z.string().email(), phone:z.string().min(7).max(30),
-    course_id:z.coerce.number().int().positive().optional(), education_level:z.string().max(150).optional(),
+    course_id:z.coerce.number().int().positive(), education_level:z.string().max(150).optional(),
     province:z.string().max(100).default('Eastern Cape'), address:z.string().max(300).optional(),
-    municipality:z.string().max(100).optional(), date_of_birth:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    municipality:z.string().max(100).optional(), date_of_birth:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/).optional(),
     id_number:z.string().max(30).optional(), employment_status:z.string().max(80).optional(),
     emergency_contact_name:z.string().max(120).optional(), emergency_contact_phone:z.string().max(30).optional(),
     previous_training:z.string().max(1500).optional(), message:z.string().max(2000).optional(),
     funding_required:z.boolean().default(false), funding_notes:z.string().max(1000).optional(),
-    privacy_consent:z.literal(true)
+    application_fee_acknowledged:z.literal(true), privacy_consent:z.literal(true)
   }).safeParse(req.body);
-  if(!parsed.success)return res.status(400).json({error:'Please complete the required details and accept the privacy notice.',details:parsed.error.flatten()});
+  if(!parsed.success)return res.status(400).json({error:'Please complete the required details, select a programme, acknowledge the compulsory R250 application fee and accept the privacy notice.',details:parsed.error.flatten()});
   const d=parsed.data;
-  if(d.course_id){const c=await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE',[d.course_id]);if(!c.rowCount)return res.status(400).json({error:'The selected programme is not available.'});}
-  const q=await pool.query('INSERT INTO admissions_applications(reference,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW(),$19) RETURNING reference,status,created_at',
-    [ref('ADM'),d.applicant_name,emailClean(d.email),d.phone,d.course_id||null,d.education_level||null,d.province,d.message||null,d.date_of_birth||null,d.id_number||null,d.address||null,d.municipality||null,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
-  res.status(201).json({message:'Application received. Keep your reference number for enquiries.',application:q.rows[0]});
+  const course=await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE',[d.course_id]);
+  if(!course.rowCount)return res.status(400).json({error:'The selected programme is not available.'});
+  const client=await pool.connect();
+  try{
+    await client.query('BEGIN');
+    const application=await client.query("INSERT INTO admissions_applications(reference,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW(),$19,'awaiting_application_fee') RETURNING id,reference,status,created_at",
+      [ref('ADM'),d.applicant_name,emailClean(d.email),d.phone,d.course_id,d.education_level||null,d.province,d.message||null,d.date_of_birth||null,d.id_number||null,d.address||null,d.municipality||null,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
+    const invoice=await client.query('INSERT INTO invoices(invoice_number,student_id,admission_application_id,description,amount) VALUES($1,NULL,$2,$3,$4) RETURNING invoice_number,description,amount,currency,status,created_at',
+      [ref('INV'),application.rows[0].id,'Compulsory application fee for '+application.rows[0].reference,APPLICATION_FEE]);
+    await client.query('COMMIT');
+    await audit(null,'admission.submitted','admission',application.rows[0].id,{application_reference:application.rows[0].reference,application_fee_invoice:invoice.rows[0].invoice_number,application_fee_amount:APPLICATION_FEE});
+    res.status(201).json({message:'Application created. A compulsory R250 application-fee invoice has been issued. The application will move to review once payment is recorded.',application:application.rows[0],application_fee_invoice:invoice.rows[0]});
+  }catch(error){await client.query('ROLLBACK');throw error;}
+  finally{client.release();}
 }));
 
 app.get('/api/bursaries', wrap(async (req, res) => {
@@ -337,14 +349,19 @@ app.patch('/api/admin/users/:id', auth, roles('administrator'), wrap(async (req,
   res.json({ message: 'User updated.' });
 }));
 app.get('/api/admin/admissions', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
-  const q = await pool.query('SELECT a.*,c.title course_title FROM admissions_applications a LEFT JOIN courses c ON c.id=a.course_id ORDER BY a.created_at DESC LIMIT 1000');
+  const q = await pool.query('SELECT a.*,c.title course_title,i.invoice_number application_fee_invoice,i.amount application_fee_amount,i.status application_fee_status FROM admissions_applications a LEFT JOIN courses c ON c.id=a.course_id LEFT JOIN invoices i ON i.admission_application_id=a.id ORDER BY a.created_at DESC LIMIT 1000');
   res.json({ applications: q.rows });
 }));
 app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
   const allowed = ['under_review','shortlisted','accepted','waitlisted','declined','enrolled'];
   if (!allowed.includes(req.body.status)) return res.status(400).json({ error: 'Invalid application status.' });
+  const existing = await pool.query('SELECT id,status FROM admissions_applications WHERE id=$1',[req.params.id]);
+  if (!existing.rowCount) return res.status(404).json({ error: 'Application not found.' });
+  if (existing.rows[0].status === 'awaiting_application_fee' && req.body.status !== 'declined') {
+    const fee = await pool.query("SELECT status FROM invoices WHERE admission_application_id=$1 ORDER BY created_at DESC LIMIT 1",[req.params.id]);
+    if (!fee.rowCount || fee.rows[0].status !== 'paid') return res.status(409).json({ error: 'The compulsory R250 application fee must be recorded as paid before this application can move into admissions review.' });
+  }
   const q = await pool.query('UPDATE admissions_applications SET status=$2,reviewer_notes=$3,reviewed_by=$4,updated_at=NOW() WHERE id=$1 RETURNING *', [req.params.id, req.body.status, req.body.reviewer_notes || null, req.user.id]);
-  if (!q.rowCount) return res.status(404).json({ error: 'Application not found.' });
   await audit(req.user.id, 'admission.reviewed', 'admission', req.params.id, { status: req.body.status });
   res.json({ application: q.rows[0] });
 }));
@@ -463,7 +480,7 @@ app.post('/api/admin/certificates', auth, roles('administrator'), wrap(async(req
   res.status(201).json({certificate:q.rows[0],verificationUrl:(process.env.PUBLIC_APP_URL||'')+'/verify/'+code});
 }));
 app.get('/api/admin/invoices', auth, roles('administrator','finance'), wrap(async(req,res)=>{
-  const q=await pool.query('SELECT i.*,u.full_name student_name,u.email FROM invoices i JOIN users u ON u.id=i.student_id ORDER BY i.created_at DESC');
+  const q=await pool.query("SELECT i.*,u.full_name student_name,u.email,a.reference application_reference,a.applicant_name,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id=i.id AND p.status='recorded'),0) paid_amount FROM invoices i LEFT JOIN users u ON u.id=i.student_id LEFT JOIN admissions_applications a ON a.id=i.admission_application_id ORDER BY i.created_at DESC");
   res.json({invoices:q.rows});
 }));
 app.post('/api/admin/invoices', auth, roles('administrator','finance'), wrap(async(req,res)=>{
@@ -475,12 +492,29 @@ app.post('/api/admin/invoices', auth, roles('administrator','finance'), wrap(asy
 app.post('/api/admin/invoices/:id/payments', auth, roles('administrator','finance'), wrap(async(req,res)=>{
   const p=z.object({amount:z.coerce.number().positive(),method:z.string().max(60).optional(),provider_reference:z.string().max(120).optional()}).safeParse(req.body);
   if(!p.success)return res.status(400).json({error:'Invalid payment record.'});
-  const q=await pool.query('INSERT INTO payments(invoice_id,amount,method,provider_reference,recorded_by) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.params.id,p.data.amount,p.data.method||null,p.data.provider_reference||null,req.user.id]);
-  const sum=await pool.query("SELECT COALESCE(SUM(amount),0) paid FROM payments WHERE invoice_id=$1 AND status='recorded'",[req.params.id]);
-  const inv=await pool.query('SELECT amount FROM invoices WHERE id=$1',[req.params.id]);
-  if(inv.rowCount)await pool.query("UPDATE invoices SET status=CASE WHEN $2 >= amount THEN 'paid' ELSE 'part_paid' END WHERE id=$1",[req.params.id,sum.rows[0].paid]);
-  res.status(201).json({payment:q.rows[0]});
+  const client=await pool.connect();
+  try{
+    await client.query('BEGIN');
+    const invoice=await client.query('SELECT id,amount,status,admission_application_id FROM invoices WHERE id=$1 FOR UPDATE',[req.params.id]);
+    if(!invoice.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Invoice not found.'});}
+    if(['paid','cancelled'].includes(invoice.rows[0].status)){await client.query('ROLLBACK');return res.status(409).json({error:'This invoice is already paid or cancelled.'});}
+    const totalBefore=await client.query("SELECT COALESCE(SUM(amount),0) paid FROM payments WHERE invoice_id=$1 AND status='recorded'",[req.params.id]);
+    const outstanding=Number(invoice.rows[0].amount)-Number(totalBefore.rows[0].paid);
+    if(p.data.amount>outstanding+0.001){await client.query('ROLLBACK');return res.status(400).json({error:'The payment exceeds the outstanding invoice balance of R'+outstanding.toFixed(2)+'.'});}
+    const payment=await client.query('INSERT INTO payments(invoice_id,amount,method,provider_reference,recorded_by) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.params.id,p.data.amount,p.data.method||null,p.data.provider_reference||null,req.user.id]);
+    const total=Number(totalBefore.rows[0].paid)+p.data.amount;
+    const nextStatus=total+0.001>=Number(invoice.rows[0].amount)?'paid':'part_paid';
+    await client.query('UPDATE invoices SET status=$2 WHERE id=$1',[req.params.id,nextStatus]);
+    if(nextStatus==='paid'&&invoice.rows[0].admission_application_id){
+      await client.query("UPDATE admissions_applications SET status='received',updated_at=NOW() WHERE id=$1 AND status='awaiting_application_fee'",[invoice.rows[0].admission_application_id]);
+    }
+    await client.query('COMMIT');
+    await audit(req.user.id,'invoice.payment_recorded','invoice',req.params.id,{amount:p.data.amount,method:p.data.method||null,status:nextStatus});
+    res.status(201).json({payment:payment.rows[0],invoice_status:nextStatus,application_released:nextStatus==='paid'&&Boolean(invoice.rows[0].admission_application_id)});
+  }catch(error){await client.query('ROLLBACK');throw error;}
+  finally{client.release();}
 }));
+
 app.post('/api/admin/announcements', auth, roles('administrator'), wrap(async(req,res)=>{
   const p=z.object({title:z.string().min(3),body:z.string().min(5),audience:z.string().default('all'),published:z.boolean().default(false)}).safeParse(req.body);
   if(!p.success)return res.status(400).json({error:'Invalid announcement.'});

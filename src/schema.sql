@@ -55,3 +55,13 @@ ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS consent_version TEX
 
 CREATE INDEX IF NOT EXISTS idx_admissions_student ON admissions_applications(student_id);
 CREATE INDEX IF NOT EXISTS idx_admissions_email ON admissions_applications(email);
+
+
+-- Mandatory R250 invoice per new programme application.
+ALTER TABLE invoices ALTER COLUMN student_id DROP NOT NULL;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS admission_application_id BIGINT REFERENCES admissions_applications(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_admission_application ON invoices(admission_application_id) WHERE admission_application_id IS NOT NULL;
+
+ALTER TABLE admissions_applications DROP CONSTRAINT IF EXISTS admissions_applications_status_check;
+ALTER TABLE admissions_applications ADD CONSTRAINT admissions_applications_status_check
+  CHECK (status IN ('awaiting_application_fee','received','under_review','shortlisted','accepted','waitlisted','declined','enrolled'));
