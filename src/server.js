@@ -63,19 +63,44 @@ app.get('/api/meta', wrap(async (req, res) => {
 }));
 
 app.post('/api/auth/register', wrap(async (req, res) => {
-  const parsed = z.object({ full_name: z.string().min(2).max(120), email: z.string().email(), password: z.string().min(10).max(128), phone: z.string().max(30).optional() }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Check your details. Passwords must contain at least 10 characters.', details: parsed.error.flatten() });
-  const data = parsed.data;
+  const parsed = z.object({
+    full_name: z.string().min(2).max(120), email: z.string().email(),
+    password: z.string().min(12).max(128), phone: z.string().min(7).max(30),
+    date_of_birth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    id_number: z.string().max(30).optional(), gender: z.string().max(40).optional(),
+    nationality: z.string().max(80).optional(), address: z.string().min(5).max(300),
+    municipality: z.string().min(2).max(100), province: z.string().min(2).max(100),
+    highest_qualification: z.string().min(2).max(150), employment_status: z.string().max(80).optional(),
+    emergency_contact_name: z.string().max(120).optional(), emergency_contact_phone: z.string().max(30).optional(),
+    previous_training: z.string().max(1500).optional(), support_needs: z.string().max(1000).optional(),
+    course_id: z.coerce.number().int().positive(), motivation: z.string().max(2000).optional(),
+    funding_required: z.boolean().default(false), funding_notes: z.string().max(1000).optional(),
+    privacy_consent: z.literal(true)
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Complete all required learner details, select a programme and accept the privacy notice.', details: parsed.error.flatten() });
+  const d = parsed.data;
+  const course = await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE', [d.course_id]);
+  if (!course.rowCount) return res.status(400).json({ error: 'The selected programme is not available.' });
+  const client = await pool.connect();
   try {
-    const hash = await bcrypt.hash(data.password, 12);
-    const created = await pool.query("INSERT INTO users(full_name,email,phone,password_hash,role) VALUES($1,$2,$3,$4,'student') RETURNING id,full_name,email,phone,role", [data.full_name, emailClean(data.email), data.phone || null, hash]);
-    await pool.query('INSERT INTO student_profiles(user_id,student_number) VALUES($1,$2)', [created.rows[0].id, ref('LGS')]);
+    await client.query('BEGIN');
+    const hash = await bcrypt.hash(d.password, 12);
+    const created = await client.query("INSERT INTO users(full_name,email,phone,password_hash,role) VALUES($1,$2,$3,$4,'student') RETURNING id,full_name,email,phone,role", [d.full_name, emailClean(d.email), d.phone, hash]);
+    const studentNumber = ref('LGS');
+    await client.query('INSERT INTO student_profiles(user_id,student_number,id_number,date_of_birth,gender,address,province,municipality,nationality,highest_qualification,employment_status,emergency_contact,emergency_contact_name,emergency_contact_phone,previous_training,support_needs,profile_complete,privacy_consent_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,TRUE,NOW())',
+      [created.rows[0].id,studentNumber,d.id_number||null,d.date_of_birth||null,d.gender||null,d.address,d.province,d.municipality,d.nationality||'South African',d.highest_qualification,d.employment_status||null,d.emergency_contact_phone||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.support_needs||null]);
+    const applicationReference = ref('ADM');
+    const application = await client.query('INSERT INTO admissions_applications(reference,student_id,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,gender,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW,$21) RETURNING reference,status,created_at',
+      [applicationReference,created.rows[0].id,d.full_name,emailClean(d.email),d.phone,d.course_id,d.highest_qualification,d.province,d.motivation||null,d.date_of_birth||null,d.id_number||null,d.gender||null,d.address,d.municipality,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
+    await client.query('COMMIT');
+    await audit(created.rows[0].id,'student.registered','student',created.rows[0].id,{application_reference:applicationReference});
     const token = jwt.sign({ sub: created.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '12h' });
-    res.status(201).json({ token, user: created.rows[0] });
+    res.status(201).json({ token, user: { ...created.rows[0], student_number: studentNumber }, application: application.rows[0] });
   } catch (error) {
+    await client.query('ROLLBACK');
     if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists.' });
     throw error;
-  }
+  } finally { client.release(); }
 }));
 app.post('/api/auth/login', wrap(async (req, res) => {
   const parsed = z.object({ email: z.string().email(), password: z.string().min(1) }).safeParse(req.body);
@@ -148,18 +173,23 @@ app.get('/api/courses/:id', wrap(async (req, res) => {
   res.json({ course: q.rows[0] });
 }));
 app.post('/api/admissions/apply', wrap(async (req, res) => {
-  const parsed = z.object({ applicant_name: z.string().min(2).max(120), email: z.string().email(), phone: z.string().min(7).max(30), course_id: z.coerce.number().int().positive().optional(), education_level: z.string().max(100).optional(), province: z.string().max(100).optional(), message: z.string().max(2000).optional() }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Please review the required application details.', details: parsed.error.flatten() });
-  const d = parsed.data;
-  if (d.course_id) {
-    const course = await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE', [d.course_id]);
-    if (!course.rowCount) return res.status(400).json({ error: 'The selected programme is not available.' });
-  }
-  const q = await pool.query(
-    'INSERT INTO admissions_applications(reference,applicant_name,email,phone,course_id,education_level,province,message) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING reference,status,created_at',
-    [ref('ADM'), d.applicant_name, emailClean(d.email), d.phone, d.course_id || null, d.education_level || null, d.province || 'Eastern Cape', d.message || null]
-  );
-  res.status(201).json({ message: 'Application received. Keep your reference number for enquiries.', application: q.rows[0] });
+  const parsed = z.object({
+    applicant_name:z.string().min(2).max(120), email:z.string().email(), phone:z.string().min(7).max(30),
+    course_id:z.coerce.number().int().positive().optional(), education_level:z.string().max(150).optional(),
+    province:z.string().max(100).default('Eastern Cape'), address:z.string().max(300).optional(),
+    municipality:z.string().max(100).optional(), date_of_birth:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    id_number:z.string().max(30).optional(), employment_status:z.string().max(80).optional(),
+    emergency_contact_name:z.string().max(120).optional(), emergency_contact_phone:z.string().max(30).optional(),
+    previous_training:z.string().max(1500).optional(), message:z.string().max(2000).optional(),
+    funding_required:z.boolean().default(false), funding_notes:z.string().max(1000).optional(),
+    privacy_consent:z.literal(true)
+  }).safeParse(req.body);
+  if(!parsed.success)return res.status(400).json({error:'Please complete the required details and accept the privacy notice.',details:parsed.error.flatten()});
+  const d=parsed.data;
+  if(d.course_id){const c=await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE',[d.course_id]);if(!c.rowCount)return res.status(400).json({error:'The selected programme is not available.'});}
+  const q=await pool.query('INSERT INTO admissions_applications(reference,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW(),$19) RETURNING reference,status,created_at',
+    [ref('ADM'),d.applicant_name,emailClean(d.email),d.phone,d.course_id||null,d.education_level||null,d.province,d.message||null,d.date_of_birth||null,d.id_number||null,d.address||null,d.municipality||null,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
+  res.status(201).json({message:'Application received. Keep your reference number for enquiries.',application:q.rows[0]});
 }));
 
 app.get('/api/bursaries', wrap(async (req, res) => {
@@ -190,7 +220,7 @@ app.get('/api/student/dashboard', auth, roles('student'), wrap(async (req, res) 
   const [profile, enrolments, admissions, bursaries, certificates, attendance, assessments, learning, invoices] = await Promise.all([
     pool.query('SELECT * FROM student_profiles WHERE user_id=$1', [id]),
     pool.query('SELECT e.*,c.title course_title,c.code FROM enrolments e JOIN courses c ON c.id=e.course_id WHERE e.student_id=$1 ORDER BY e.created_at DESC', [id]),
-    pool.query('SELECT reference,status,created_at FROM admissions_applications WHERE email=$1 ORDER BY created_at DESC', [req.user.email]),
+    pool.query('SELECT reference,status,created_at,course_id,education_level FROM admissions_applications WHERE student_id=$1 OR email=$2 ORDER BY created_at DESC', [id,req.user.email]),
     pool.query('SELECT ba.reference,ba.status,ba.created_at,b.title bursary_title FROM bursary_applications ba JOIN bursaries b ON b.id=ba.bursary_id WHERE ba.student_id=$1 ORDER BY ba.created_at DESC', [id]),
     pool.query('SELECT ce.certificate_number,ce.verification_code,ce.issue_date,ce.status,c.title course_title FROM certificates ce JOIN courses c ON c.id=ce.course_id WHERE ce.student_id=$1', [id]),
     pool.query('SELECT ar.status,COUNT(*)::int count FROM attendance_records ar WHERE ar.student_id=$1 GROUP BY ar.status', [id]),
@@ -201,12 +231,21 @@ app.get('/api/student/dashboard', auth, roles('student'), wrap(async (req, res) 
   res.json({ profile: profile.rows[0] || null, enrolments: enrolments.rows, admissions: admissions.rows, bursaryApplications: bursaries.rows, certificates: certificates.rows, attendance: attendance.rows, assessments: assessments.rows, learning: learning.rows[0], invoices: invoices.rows });
 }));
 app.patch('/api/student/profile', auth, wrap(async (req, res) => {
-  const parsed = z.object({ phone: z.string().max(30).optional(), id_number: z.string().max(30).optional(), date_of_birth: z.string().optional(), gender: z.string().max(40).optional(), address: z.string().max(300).optional(), province: z.string().max(100).optional(), highest_qualification: z.string().max(150).optional(), emergency_contact: z.string().max(150).optional() }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid profile details.' });
-  const d = parsed.data;
-  await pool.query('UPDATE users SET phone=COALESCE($2,phone),updated_at=NOW() WHERE id=$1', [req.user.id, d.phone || null]);
-  await pool.query("INSERT INTO student_profiles(user_id,id_number,date_of_birth,gender,address,province,highest_qualification,emergency_contact,profile_complete) VALUES($1,$2,$3,$4,$5,$6,$7,$8,TRUE) ON CONFLICT(user_id) DO UPDATE SET id_number=COALESCE(EXCLUDED.id_number,student_profiles.id_number),date_of_birth=COALESCE(EXCLUDED.date_of_birth,student_profiles.date_of_birth),gender=COALESCE(EXCLUDED.gender,student_profiles.gender),address=COALESCE(EXCLUDED.address,student_profiles.address),province=COALESCE(EXCLUDED.province,student_profiles.province),highest_qualification=COALESCE(EXCLUDED.highest_qualification,student_profiles.highest_qualification),emergency_contact=COALESCE(EXCLUDED.emergency_contact,student_profiles.emergency_contact),profile_complete=TRUE", [req.user.id, d.id_number || null, d.date_of_birth || null, d.gender || null, d.address || null, d.province || null, d.highest_qualification || null, d.emergency_contact || null]);
-  res.json({ message: 'Profile updated.' });
+  const parsed = z.object({
+    phone:z.string().min(7).max(30).optional(), id_number:z.string().max(30).optional(),
+    date_of_birth:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), gender:z.string().max(40).optional(),
+    nationality:z.string().max(80).optional(), address:z.string().max(300).optional(),
+    municipality:z.string().max(100).optional(), province:z.string().max(100).optional(),
+    highest_qualification:z.string().max(150).optional(), employment_status:z.string().max(80).optional(),
+    emergency_contact_name:z.string().max(120).optional(), emergency_contact_phone:z.string().max(30).optional(),
+    previous_training:z.string().max(1500).optional(), support_needs:z.string().max(1000).optional()
+  }).safeParse(req.body);
+  if(!parsed.success)return res.status(400).json({error:'Invalid profile details.',details:parsed.error.flatten()});
+  const d=parsed.data;
+  await pool.query('UPDATE users SET phone=COALESCE($2,phone),updated_at=NOW() WHERE id=$1',[req.user.id,d.phone||null]);
+  await pool.query('INSERT INTO student_profiles(user_id,id_number,date_of_birth,gender,nationality,address,municipality,province,highest_qualification,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,support_needs,profile_complete) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,TRUE) ON CONFLICT(user_id) DO UPDATE SET id_number=COALESCE(EXCLUDED.id_number,student_profiles.id_number),date_of_birth=COALESCE(EXCLUDED.date_of_birth,student_profiles.date_of_birth),gender=COALESCE(EXCLUDED.gender,student_profiles.gender),nationality=COALESCE(EXCLUDED.nationality,student_profiles.nationality),address=COALESCE(EXCLUDED.address,student_profiles.address),municipality=COALESCE(EXCLUDED.municipality,student_profiles.municipality),province=COALESCE(EXCLUDED.province,student_profiles.province),highest_qualification=COALESCE(EXCLUDED.highest_qualification,student_profiles.highest_qualification),employment_status=COALESCE(EXCLUDED.employment_status,student_profiles.employment_status),emergency_contact_name=COALESCE(EXCLUDED.emergency_contact_name,student_profiles.emergency_contact_name),emergency_contact_phone=COALESCE(EXCLUDED.emergency_contact_phone,student_profiles.emergency_contact_phone),previous_training=COALESCE(EXCLUDED.previous_training,student_profiles.previous_training),support_needs=COALESCE(EXCLUDED.support_needs,student_profiles.support_needs),profile_complete=TRUE',
+    [req.user.id,d.id_number||null,d.date_of_birth||null,d.gender||null,d.nationality||null,d.address||null,d.municipality||null,d.province||null,d.highest_qualification||null,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.support_needs||null]);
+  res.json({message:'Learner profile updated.'});
 }));
 app.get('/api/student/learning', auth, roles('student'), wrap(async (req, res) => {
   const q = await pool.query("SELECT lm.*,c.title course_title,COALESCE(mp.status,'not_started') status,mp.completed_at FROM enrolments e JOIN learning_modules lm ON lm.course_id=e.course_id JOIN courses c ON c.id=e.course_id LEFT JOIN module_progress mp ON mp.module_id=lm.id AND mp.student_id=e.student_id WHERE e.student_id=$1 ORDER BY c.title,lm.sequence_no", [req.user.id]);
