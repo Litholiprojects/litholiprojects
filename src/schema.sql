@@ -27,3 +27,31 @@ CREATE INDEX IF NOT EXISTS idx_bursary_apps_student ON bursary_applications(stud
 CREATE INDEX IF NOT EXISTS idx_enrolments_student ON enrolments(student_id);
 CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records(student_id);
 CREATE INDEX IF NOT EXISTS idx_certificates_verification ON certificates(verification_code);
+
+-- Learner application enrichment and POPIA consent tracking.
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS municipality TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS nationality TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS employment_status TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS emergency_contact_name TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS emergency_contact_phone TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS previous_training TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS support_needs TEXT;
+ALTER TABLE student_profiles ADD COLUMN IF NOT EXISTS privacy_consent_at TIMESTAMPTZ;
+
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS student_id BIGINT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS date_of_birth DATE;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS id_number TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS gender TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS address TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS municipality TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS employment_status TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS emergency_contact_name TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS emergency_contact_phone TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS previous_training TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS funding_required BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS funding_notes TEXT;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS privacy_consent_at TIMESTAMPTZ;
+ALTER TABLE admissions_applications ADD COLUMN IF NOT EXISTS consent_version TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_admissions_student ON admissions_applications(student_id);
+CREATE INDEX IF NOT EXISTS idx_admissions_email ON admissions_applications(email);
