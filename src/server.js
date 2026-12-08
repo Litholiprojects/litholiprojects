@@ -85,6 +85,51 @@ app.post('/api/auth/login', wrap(async (req, res) => {
   const user = q.rows[0]; delete user.password_hash; delete user.is_active;
   res.json({ token: jwt.sign({ sub: user.id }, process.env.JWT_SECRET, { expiresIn: '12h' }), user });
 }));
+app.get('/api/auth/bootstrap-status', wrap(async (req, res) => {
+  const admins = await pool.query("SELECT COUNT(*)::int count FROM users WHERE role='administrator' AND is_active=TRUE");
+  res.json({ enabled: admins.rows[0].count === 0 && Boolean(process.env.ADMIN_BOOTSTRAP_TOKEN) });
+}));
+app.post('/api/auth/bootstrap-admin', wrap(async (req, res) => {
+  if (!process.env.ADMIN_BOOTSTRAP_TOKEN) return res.status(503).json({ error: 'Administrator setup is not configured.' });
+  const parsed = z.object({
+    full_name: z.string().min(2).max(120),
+    email: z.string().email(),
+    password: z.string().min(12).max(128),
+    bootstrap_token: z.string().min(20).max(256)
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a name, valid email, password of at least 12 characters and the setup token.' });
+  const supplied = Buffer.from(parsed.data.bootstrap_token);
+  const expected = Buffer.from(process.env.ADMIN_BOOTSTRAP_TOKEN);
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    return res.status(403).json({ error: 'The administrator setup token is incorrect.' });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [81720451]);
+    const admins = await client.query("SELECT COUNT(*)::int count FROM users WHERE role='administrator' AND is_active=TRUE");
+    if (admins.rows[0].count > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'The initial administrator has already been created.' });
+    }
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+    const created = await client.query(
+      "INSERT INTO users(full_name,email,password_hash,role) VALUES($1,$2,$3,'administrator') RETURNING id,full_name,email,phone,role",
+      [parsed.data.full_name, emailClean(parsed.data.email), passwordHash]
+    );
+    await client.query('INSERT INTO student_profiles(user_id) VALUES($1) ON CONFLICT DO NOTHING', [created.rows[0].id]);
+    await client.query('COMMIT');
+    await audit(created.rows[0].id, 'administrator.initialised', 'user', created.rows[0].id);
+    const token = jwt.sign({ sub: created.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '12h' });
+    res.status(201).json({ token, user: created.rows[0] });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists.' });
+    throw error;
+  } finally {
+    client.release();
+  }
+}));
 app.get('/api/auth/me', auth, wrap(async (req, res) => {
   const p = await pool.query('SELECT * FROM student_profiles WHERE user_id=$1', [req.user.id]);
   res.json({ user: req.user, profile: p.rows[0] || null });
