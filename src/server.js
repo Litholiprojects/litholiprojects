@@ -39,6 +39,18 @@ const uploadCv = (req, res, next) => cvMultipartParser.single('cv')(req, res, er
   }
   return res.status(400).json({ error: 'Upload one CV only. Accepted formats are PDF, DOC or DOCX.' });
 });
+
+const businessDocsParser = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 8, fields: 120, fieldSize: 30000 }
+});
+const uploadBusinessDocuments = (req, res, next) => businessDocsParser.array('business_documents', 8)(req, res, error => {
+  if (!error) return next();
+  if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'Each supporting document must be 8 MB or smaller.' });
+  }
+  return res.status(400).json({ error: 'Upload no more than 8 supporting files.' });
+});
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/business-support', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false }));
@@ -79,6 +91,31 @@ const saveApplicationCv = async (client, applicationId, cv) => {
     [applicationId, 'cv', cv.originalFilename, cv.mimeType, cv.buffer.length, sha256, cv.buffer]
   );
   return true;
+};
+
+const validateBusinessDocument = file => {
+  const rawName = String(file.originalname || 'supporting-document');
+  const baseName = rawName.split(/[\\\\/]/).pop() || 'supporting-document';
+  const extension = (baseName.toLowerCase().match(/\\.([a-z0-9]+)$/) || [])[1];
+  const buffer = file.buffer;
+  let mimeType = null;
+  if (extension === 'pdf' && buffer.subarray(0, 5).toString('ascii') === '%PDF-') mimeType = 'application/pdf';
+  else if (extension === 'docx' && buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b) mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  else if (extension === 'doc' && buffer.subarray(0, 8).equals(Buffer.from([0xD0,0xCF,0x11,0xE0,0xA1,0xB1,0x1A,0xE1]))) mimeType = 'application/msword';
+  else if (extension === 'png' && buffer.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]))) mimeType = 'image/png';
+  else if (['jpg','jpeg'].includes(extension) && buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) mimeType = 'image/jpeg';
+  if (!mimeType) return false;
+  const originalFilename = baseName.replace(/[\\r\\n"]/g, '_').replace(/[^\\p{L}\\p{N}._ -]/gu, '_').slice(0, 180) || ('document.' + extension);
+  return { originalFilename, mimeType, buffer };
+};
+const saveBusinessDocuments = async (client, applicationId, documents) => {
+  for (const document of documents) {
+    const sha256 = crypto.createHash('sha256').update(document.buffer).digest('hex');
+    await client.query(
+      'INSERT INTO business_support_documents(application_id,original_filename,mime_type,file_size,sha256,file_data) VALUES($1,$2,$3,$4,$5,$6)',
+      [applicationId, document.originalFilename, document.mimeType, document.buffer.length, sha256, document.buffer]
+    );
+  }
 };
 const roles = (...allowed) => (req, res, next) => {
   if (!req.user || !allowed.includes(req.user.role)) return res.status(403).json({ error: 'You do not have permission to perform this action.' });
@@ -257,7 +294,7 @@ app.post('/api/admissions/apply', uploadCv, wrap(async (req, res) => {
 }));
 
 
-app.post('/api/business-support/apply', wrap(async (req, res) => {
+app.post('/api/business-support/apply', uploadBusinessDocuments, wrap(async (req, res) => {
   const parsed = z.object({
     full_name: z.string().min(2).max(120),
     email: z.string().email().max(254),
@@ -292,21 +329,38 @@ app.post('/api/business-support/apply', wrap(async (req, res) => {
     preferred_timeline: z.string().max(80).optional(),
     available_budget: z.string().max(120).optional(),
     additional_notes: z.string().max(2500).optional(),
-    privacy_consent: z.literal(true),
-    approval_acknowledgement: z.literal(true),
+    privacy_consent: requiredConsent,
+    approval_acknowledgement: requiredConsent,
     website_url: z.string().max(300).optional()
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Please complete the required contact, business, industry, support-needs and consent fields.', details: parsed.error.flatten() });
   const d = parsed.data;
   if (d.website_url) return res.status(400).json({ error: 'The enquiry could not be accepted.' });
+  const files = req.files || [];
+  const docs = files.map(validateBusinessDocument);
+  if (docs.some(document => !document)) return res.status(400).json({ error: 'Supporting files must be valid PDF, DOC, DOCX, JPG or PNG files.' });
+  const totalBytes = docs.reduce((sum, document) => sum + document.buffer.length, 0);
+  if (totalBytes > 25 * 1024 * 1024) return res.status(413).json({ error: 'Supporting documents must total 25 MB or less.' });
   const { privacy_consent, approval_acknowledgement, website_url, ...details } = d;
   const reference = ref('BIZ');
-  const saved = await pool.query(
-    'INSERT INTO business_support_applications(reference,full_name,email,phone,business_name,industry,business_stage,support_needs,details,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,NOW(),$10) RETURNING id,reference,status,created_at',
-    [reference,d.full_name,emailClean(d.email),d.phone,d.business_name||null,d.industry,d.business_stage,JSON.stringify(d.support_needs),JSON.stringify(details),'LGS-POPIA-2026-01']
-  );
-  await audit(null,'business_support.submitted','business_support_application',saved.rows[0].id,{reference,industry:d.industry,business_stage:d.business_stage});
-  res.status(201).json({ message:'Your business-support enquiry has been received. The Centre will review the information and contact you using your preferred contact method.', application:saved.rows[0] });
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query('BEGIN');
+    saved = await client.query(
+      'INSERT INTO business_support_applications(reference,full_name,email,phone,business_name,industry,business_stage,support_needs,details,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,NOW(),$10) RETURNING id,reference,status,created_at',
+      [reference,d.full_name,emailClean(d.email),d.phone,d.business_name||null,d.industry,d.business_stage,JSON.stringify(d.support_needs),JSON.stringify(details),'LGS-POPIA-2026-01']
+    );
+    await saveBusinessDocuments(client, saved.rows[0].id, docs);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(null,'business_support.submitted','business_support_application',saved.rows[0].id,{reference,industry:d.industry,business_stage:d.business_stage,document_count:docs.length});
+  res.status(201).json({ message:'Your business-support enquiry and supporting documents have been received. The Centre will review the information and contact you using your preferred contact method.', application:saved.rows[0], documents_uploaded:docs.length });
 }));
 app.get('/api/bursaries', wrap(async (req, res) => {
   const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email provider_email,p.contact_phone provider_phone FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.status='open' AND (b.closes_at IS NULL OR b.closes_at>=CURRENT_DATE) ORDER BY b.closes_at NULLS LAST,b.created_at DESC");
@@ -442,8 +496,22 @@ app.get('/api/admin/overview', auth, roles('administrator','finance'), wrap(asyn
 }));
 
 app.get('/api/admin/business-support-applications', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
-  const q = await pool.query('SELECT id,reference,full_name,email,phone,business_name,industry,business_stage,support_needs,details,status,reviewer_notes,created_at,updated_at FROM business_support_applications ORDER BY created_at DESC LIMIT 500');
+  const q = await pool.query(`SELECT b.id,b.reference,b.full_name,b.email,b.phone,b.business_name,b.industry,b.business_stage,b.support_needs,b.details,b.status,b.reviewer_notes,b.created_at,b.updated_at,COALESCE((SELECT json_agg(json_build_object('id',d.id,'original_filename',d.original_filename,'mime_type',d.mime_type,'file_size',d.file_size,'uploaded_at',d.uploaded_at) ORDER BY d.uploaded_at) FROM business_support_documents d WHERE d.application_id=b.id),'[]'::json) documents FROM business_support_applications b ORDER BY b.created_at DESC LIMIT 500`);
   res.json({ applications: q.rows });
+}));
+
+app.get('/api/admin/business-support-applications/:id/documents/:documentId', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
+  const q = await pool.query('SELECT original_filename,mime_type,file_size,file_data FROM business_support_documents WHERE id=$1 AND application_id=$2',[req.params.documentId,req.params.id]);
+  if (!q.rowCount) return res.status(404).json({error:'Supporting document not found.'});
+  const document=q.rows[0];
+  const filename=document.original_filename.replace(/[\\r\\n"]/g,'_');
+  await audit(req.user.id,'business_support.document_downloaded','business_support_application',req.params.id,{filename,document_id:req.params.documentId});
+  res.setHeader('Content-Type',document.mime_type);
+  res.setHeader('Content-Length',String(document.file_size));
+  res.setHeader('Content-Disposition','attachment; filename="' + filename + '"');
+  res.setHeader('Cache-Control','private, no-store');
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.send(document.file_data);
 }));
 app.patch('/api/admin/business-support-applications/:id', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
   const parsed = z.object({ status: z.enum(BUSINESS_SUPPORT_STATUSES), reviewer_notes: z.string().max(3000).optional() }).safeParse(req.body);
