@@ -602,7 +602,7 @@ app.post('/api/admin/enrolments', auth, roles('administrator'), wrap(async (req,
   await audit(req.user.id, 'enrolment.created', 'enrolment', q.rows[0].id);
   res.status(201).json({ enrolment: q.rows[0] });
 }));
-app.get('/api/admin/courses', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+app.get('/api/admin/courses', auth, roles('administrator','facilitator','assessor'), wrap(async (req, res) => {
   const q = await pool.query('SELECT c.*,cc.name category FROM courses c LEFT JOIN course_categories cc ON cc.id=c.category_id ORDER BY cc.name,c.title');
   res.json({ courses: q.rows });
 }));
