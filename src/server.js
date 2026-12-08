@@ -758,7 +758,13 @@ app.get('/api/announcements', auth, wrap(async(req,res)=>{
 
 
 // ---- System administration: learner records, delivery, quality and operations ----
-app.get('/api/admin/students', auth, roles('administrator','facilitator','assessor'), wrap(async (req,res) => {
+app.get('/api/admin/students', auth, roles('administrator','facilitator','assessor','finance'), wrap(async (req,res) => {
+  if (req.user.role === 'finance') {
+    const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.is_active,u.created_at,sp.student_number
+      FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id
+      WHERE u.role='student' ORDER BY u.created_at DESC LIMIT 1000`);
+    return res.json({students:q.rows});
+  }
   const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.role,u.is_active,u.created_at,
     sp.student_number,sp.id_number,sp.date_of_birth,sp.gender,sp.address,sp.province,sp.municipality,
     sp.nationality,sp.highest_qualification,sp.employment_status,sp.emergency_contact_name,
