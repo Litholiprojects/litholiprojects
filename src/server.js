@@ -840,6 +840,15 @@ app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'
   await audit(req.user.id, 'admission.reviewed', 'admission', req.params.id, { status: req.body.status });
   res.json({ application: q.rows[0] });
 }));
+app.get('/api/admin/enrolments', auth, roles('administrator','facilitator','finance'), wrap(async(req,res) => {
+  const q=await pool.query(`SELECT e.*,u.full_name student_name,u.email student_email,sp.student_number,
+    c.title course_title,c.code course_code,a.reference admission_reference
+    FROM enrolments e JOIN users u ON u.id=e.student_id JOIN courses c ON c.id=e.course_id
+    LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    LEFT JOIN admissions_applications a ON a.id=e.admission_application_id
+    ORDER BY e.created_at DESC`);
+  res.json({enrolments:q.rows});
+}));
 app.post('/api/admin/enrolments', auth, roles('administrator'), wrap(async (req, res) => {
   const parsed = z.object({
     student_id: z.coerce.number().int().positive(),
@@ -904,6 +913,22 @@ app.get('/api/admin/assessments/:id/results', auth, roles('administrator','asses
     WHERE e.course_id=$2 AND e.status IN ('active','completed')
     ORDER BY u.full_name`,[req.params.id,assessment.rows[0].course_id]);
   res.json({assessment:assessment.rows[0],results:q.rows});
+}));
+app.post('/api/admin/certificates', auth, roles('administrator'), wrap(async(req,res) => {
+  const p=z.object({
+    student_id:z.coerce.number().int().positive(),
+    course_id:z.coerce.number().int().positive(),
+    result:z.string().max(160).optional(),
+    expiry_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
+  }).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Select a learner and programme and enter a valid expiry date.'});
+  const completed=await pool.query("SELECT id FROM enrolments WHERE student_id=$1 AND course_id=$2 AND status='completed' LIMIT 1",[p.data.student_id,p.data.course_id]);
+  if(!completed.rowCount)return res.status(409).json({error:'A certificate can only be issued after a completed enrolment is recorded for this learner and programme.'});
+  const number=ref('LGS-CERT'),code=crypto.randomBytes(18).toString('hex');
+  const q=await pool.query('INSERT INTO certificates(certificate_number,verification_code,student_id,course_id,result,expiry_date) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
+    [number,code,p.data.student_id,p.data.course_id,p.data.result||null,p.data.expiry_date||null]);
+  await audit(req.user.id,'certificate.issued','certificate',q.rows[0].id,{student_id:p.data.student_id,course_id:p.data.course_id});
+  res.status(201).json({certificate:q.rows[0]});
 }));
 app.get('/api/admin/certificates', auth, roles('administrator','assessor','facilitator'), wrap(async(req,res) => {
   const q=await pool.query(`SELECT c.*,u.full_name student_name,u.email student_email,sp.student_number,co.title course_title
