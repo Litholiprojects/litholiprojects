@@ -112,3 +112,25 @@ CREATE TABLE IF NOT EXISTS application_documents (
 );
 CREATE INDEX IF NOT EXISTS idx_application_documents_admission
   ON application_documents(admission_application_id);
+
+
+-- Supporting files attached to business-support enquiries. Files remain private
+-- in PostgreSQL and can be retrieved only through authenticated staff routes.
+CREATE TABLE IF NOT EXISTS business_support_documents (
+  id BIGSERIAL PRIMARY KEY,
+  application_id BIGINT NOT NULL REFERENCES business_support_applications(id) ON DELETE CASCADE,
+  original_filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL CHECK (mime_type IN (
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'image/jpeg',
+    'image/png'
+  )),
+  file_size INTEGER NOT NULL CHECK (file_size BETWEEN 1 AND 8388608),
+  sha256 CHAR(64) NOT NULL,
+  file_data BYTEA NOT NULL,
+  uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_business_support_documents_application
+  ON business_support_documents(application_id);
