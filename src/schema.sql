@@ -65,3 +65,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_admission_application ON invoices
 ALTER TABLE admissions_applications DROP CONSTRAINT IF EXISTS admissions_applications_status_check;
 ALTER TABLE admissions_applications ADD CONSTRAINT admissions_applications_status_check
   CHECK (status IN ('awaiting_application_fee','received','under_review','shortlisted','accepted','waitlisted','declined','enrolled'));
+
+
+-- Public adult and rural-enterprise assistance applications.
+CREATE TABLE IF NOT EXISTS business_support_applications (
+  id BIGSERIAL PRIMARY KEY,
+  reference TEXT NOT NULL UNIQUE,
+  full_name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  business_name TEXT,
+  industry TEXT NOT NULL,
+  business_stage TEXT NOT NULL,
+  support_needs JSONB NOT NULL DEFAULT '[]'::jsonb,
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new','contacted','consultation_booked','in_development','awaiting_external_decision','approved','established','closed')),
+  reviewer_notes TEXT,
+  reviewed_by BIGINT REFERENCES users(id),
+  privacy_consent_at TIMESTAMPTZ NOT NULL,
+  consent_version TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_business_support_created ON business_support_applications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_business_support_status ON business_support_applications(status);
+CREATE INDEX IF NOT EXISTS idx_business_support_industry ON business_support_applications(industry);

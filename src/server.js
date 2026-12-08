@@ -29,6 +29,9 @@ app.use(cors({ origin: (origin, callback) => { if (!origin || !allowedOrigins.le
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
+app.use('/api/business-support', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false }));
+const BUSINESS_INDUSTRIES = ["Agriculture, forestry and fishing","Mining and quarrying","Manufacturing and processing","Electricity, gas, utilities and renewable energy","Water, sanitation and waste services","Construction and built environment","Wholesale and retail trade","Transport, logistics and storage","Accommodation, tourism and travel","Food services, catering and hospitality","Information technology, software and telecommunications","Finance, insurance and fintech","Real estate and property services","Professional, scientific and technical services","Administrative and business support services","Education, training and childcare","Healthcare, medical and social care","Arts, culture, media and entertainment","Creative industries, fashion and textiles","Beauty, personal care and wellness","Automotive, machinery and equipment repairs","Security and safety services","Cleaning, facilities and property maintenance","Environmental services and recycling","Community services, NGOs and cooperatives","E-commerce and online businesses","Other / mixed industry"];
+const BUSINESS_SUPPORT_STATUSES = ['new','contacted','consultation_booked','in_development','awaiting_external_decision','approved','established','closed'];
 
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const ref = prefix => prefix + '-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
@@ -204,6 +207,58 @@ app.post('/api/admissions/apply', wrap(async (req, res) => {
   finally{client.release();}
 }));
 
+
+app.post('/api/business-support/apply', wrap(async (req, res) => {
+  const parsed = z.object({
+    full_name: z.string().min(2).max(120),
+    email: z.string().email().max(254),
+    phone: z.string().min(7).max(30),
+    preferred_contact: z.enum(['WhatsApp','Phone call','Email']).default('WhatsApp'),
+    business_name: z.string().max(160).optional(),
+    business_stage: z.enum(['idea','planning','newly_registered','operating','growing','cooperative','informal_trading']),
+    legal_structure: z.string().max(100).optional(),
+    registration_status: z.enum(['not_registered','registered','registration_in_progress','not_sure']),
+    registration_number: z.string().max(80).optional(),
+    industry: z.string().min(2).max(120).refine(value => BUSINESS_INDUSTRIES.includes(value), 'Select a listed industry.'),
+    sub_sector: z.string().max(160).optional(),
+    business_description: z.string().min(20).max(3000),
+    start_date: z.string().max(30).optional(),
+    physical_address: z.string().max(300).optional(),
+    village_town: z.string().min(2).max(120),
+    municipality: z.string().min(2).max(120),
+    district: z.string().max(120).optional(),
+    province: z.string().min(2).max(100),
+    postal_code: z.string().max(12).optional(),
+    employees: z.string().max(50).optional(),
+    customer_market: z.string().max(1500).optional(),
+    website_social: z.string().max(300).optional(),
+    support_needs: z.array(z.string().min(2).max(120)).min(1).max(40),
+    other_support: z.string().max(2000).optional(),
+    business_plan_status: z.enum(['not_started','drafting','ready_for_submission','submitted_waiting','approved','uploaded','declined','not_applicable']),
+    funding_status: z.enum(['not_seeking','exploring','preparing','submitted','awaiting_decision','approved','declined','not_sure']),
+    funding_provider: z.string().max(180).optional(),
+    funding_amount: z.preprocess(value => value === '' || value == null ? undefined : value, z.coerce.number().nonnegative().max(100000000).optional()),
+    funding_purpose: z.string().max(1500).optional(),
+    documents_available: z.array(z.string().min(2).max(120)).max(30).default([]),
+    preferred_timeline: z.string().max(80).optional(),
+    available_budget: z.string().max(120).optional(),
+    additional_notes: z.string().max(2500).optional(),
+    privacy_consent: z.literal(true),
+    approval_acknowledgement: z.literal(true),
+    website_url: z.string().max(300).optional()
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Please complete the required contact, business, industry, support-needs and consent fields.', details: parsed.error.flatten() });
+  const d = parsed.data;
+  if (d.website_url) return res.status(400).json({ error: 'The enquiry could not be accepted.' });
+  const { privacy_consent, approval_acknowledgement, website_url, ...details } = d;
+  const reference = ref('BIZ');
+  const saved = await pool.query(
+    'INSERT INTO business_support_applications(reference,full_name,email,phone,business_name,industry,business_stage,support_needs,details,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,NOW(),$10) RETURNING id,reference,status,created_at',
+    [reference,d.full_name,emailClean(d.email),d.phone,d.business_name||null,d.industry,d.business_stage,JSON.stringify(d.support_needs),JSON.stringify(details),'LGS-POPIA-2026-01']
+  );
+  await audit(null,'business_support.submitted','business_support_application',saved.rows[0].id,{reference,industry:d.industry,business_stage:d.business_stage});
+  res.status(201).json({ message:'Your business-support enquiry has been received. The Centre will review the information and contact you using your preferred contact method.', application:saved.rows[0] });
+}));
 app.get('/api/bursaries', wrap(async (req, res) => {
   const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email provider_email,p.contact_phone provider_phone FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.status='open' AND (b.closes_at IS NULL OR b.closes_at>=CURRENT_DATE) ORDER BY b.closes_at NULLS LAST,b.created_at DESC");
   res.json({ bursaries: q.rows });
@@ -335,6 +390,20 @@ app.get('/api/admin/overview', auth, roles('administrator','finance'), wrap(asyn
     pool.query("SELECT COALESCE(SUM(amount),0)::numeric(14,2) amount FROM payments WHERE status='recorded'")
   ]);
   res.json({ users: users.rows, courses: courses.rows[0].count, admissions: admissions.rows, bursaryApplications: bursaries.rows, openBursaries: openBursaries.rows[0].count, enrolments: enrolments.rows, recordedPayments: payments.rows[0].amount });
+}));
+
+app.get('/api/admin/business-support-applications', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+  const q = await pool.query('SELECT id,reference,full_name,email,phone,business_name,industry,business_stage,support_needs,details,status,reviewer_notes,created_at,updated_at FROM business_support_applications ORDER BY created_at DESC LIMIT 500');
+  res.json({ applications: q.rows });
+}));
+app.patch('/api/admin/business-support-applications/:id', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+  const parsed = z.object({ status: z.enum(BUSINESS_SUPPORT_STATUSES), reviewer_notes: z.string().max(3000).optional() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:'Choose a valid business-support status.' });
+  const q = await pool.query('UPDATE business_support_applications SET status=$2,reviewer_notes=COALESCE($3,reviewer_notes),reviewed_by=$4,updated_at=NOW() WHERE id=$1 RETURNING id,reference,status,reviewer_notes,updated_at',
+    [req.params.id,parsed.data.status,parsed.data.reviewer_notes ?? null,req.user.id]);
+  if (!q.rowCount) return res.status(404).json({ error:'Business-support enquiry not found.' });
+  await audit(req.user.id,'business_support.reviewed','business_support_application',req.params.id,{status:parsed.data.status});
+  res.json({ application:q.rows[0] });
 }));
 app.get('/api/admin/users', auth, roles('administrator'), wrap(async (req, res) => {
   const q = await pool.query('SELECT id,full_name,email,phone,role,is_active,created_at FROM users ORDER BY created_at DESC LIMIT 500');
