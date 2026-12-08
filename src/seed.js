@@ -40,6 +40,7 @@ const courses = [
 ['SAF-FIRE-022','Fire Safety and Emergency Preparedness','Safety and Compliance','Fire prevention, emergency roles, evacuation awareness and preparedness planning.',['Fire prevention','Emergency procedures','Evacuation awareness','Emergency communication'],'Open access','1 week'],
 ['SAF-ENV-023','Environmental Awareness and Waste Management','Safety and Compliance','Environmental responsibilities, waste segregation, pollution prevention and housekeeping.',['Waste streams','Segregation','Pollution prevention','Environmental records'],'Open access','1 week'],
 ['SAF-INC-024','Incident Reporting and Investigation Awareness','Safety and Compliance','Document incidents, gather facts and understand corrective and preventive action.',['Incident records','Evidence preservation','Contributing factors','Corrective actions'],'OHS awareness recommended','1 week'],
+['SAF-SEC-041','Security Services and Guarding Fundamentals','Safety and Compliance','Introductory awareness of the security-services sector, professional conduct, access-control principles, communication, observation, incident reporting, emergency preparedness and compliance responsibilities. This foundational programme does not confer a PSIRA grade, registration or professional authorisation.',['Security-sector roles and responsibilities','Professional conduct, ethics and customer service','Access-control principles and visitor management awareness','Observation, communication and incident-recording awareness','Emergency preparedness and reporting responsibilities','PSIRA and sector-compliance awareness'],'Open access','2 weeks'],
 ['AGR-CROP-025','Crop Production Fundamentals','Agriculture','Soil, crop selection, planting, irrigation, crop care and harvesting principles.',['Soil preparation','Crop planning','Irrigation awareness','Harvest handling'],'Open access','2 weeks'],
 ['AGR-POUL-026','Poultry Production Fundamentals','Agriculture','Introduction to poultry housing, flock management, biosecurity, feeding and recordkeeping.',['Housing','Biosecurity','Feeding principles','Production records'],'Open access','2 weeks'],
 ['AGR-LIVE-027','Livestock Production Fundamentals','Agriculture','Introduction to animal husbandry, welfare, feeding, housing and farm records.',['Animal welfare','Housing','Feeding','Farm records'],'Open access','2 weeks'],
@@ -80,7 +81,7 @@ const courses = [
         await pool.query('INSERT INTO student_profiles(user_id) VALUES($1) ON CONFLICT DO NOTHING', [user.rows[0].id]);
       }
     }
-    console.log('Litholi database schema and 40-course catalogue are ready.');
+    console.log('Litholi database schema and 41-course catalogue are ready.');
   } catch (error) {
     console.error('Database initialisation failed:', error);
     process.exitCode = 1;

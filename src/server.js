@@ -30,7 +30,7 @@ app.use(express.json({ limit: '1mb' }));
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/business-support', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false }));
-const BUSINESS_INDUSTRIES = ["Agriculture, forestry and fishing","Mining and quarrying","Manufacturing and processing","Electricity, gas, utilities and renewable energy","Water, sanitation and waste services","Construction and built environment","Wholesale and retail trade","Transport, logistics and storage","Accommodation, tourism and travel","Food services, catering and hospitality","Information technology, software and telecommunications","Finance, insurance and fintech","Real estate and property services","Professional, scientific and technical services","Administrative and business support services","Education, training and childcare","Healthcare, medical and social care","Arts, culture, media and entertainment","Creative industries, fashion and textiles","Beauty, personal care and wellness","Automotive, machinery and equipment repairs","Security and safety services","Cleaning, facilities and property maintenance","Environmental services and recycling","Community services, NGOs and cooperatives","E-commerce and online businesses","Other / mixed industry"];
+const BUSINESS_INDUSTRIES = ["Agriculture, forestry and fishing","Mining and quarrying","Manufacturing and processing","Electricity, gas, utilities and renewable energy","Water, sanitation and waste services","Construction and built environment","Wholesale and retail trade","Transport, logistics and storage","Accommodation, tourism and travel","Food services, catering and hospitality","Information technology, software and telecommunications","Finance, insurance and fintech","Real estate and property services","Professional, scientific and technical services","Administrative and business support services","Education, training and childcare","Healthcare, medical and social care","Arts, culture, media and entertainment","Creative industries, fashion and textiles","Beauty, personal care and wellness","Automotive, machinery and equipment repairs","Security and safety services","Security, guarding and private security services","Cleaning, facilities and property maintenance","Environmental services and recycling","Community services, NGOs and cooperatives","E-commerce and online businesses","Other / mixed industry"];
 const BUSINESS_SUPPORT_STATUSES = ['new','contacted','consultation_booked','in_development','awaiting_external_decision','approved','established','closed'];
 
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -604,6 +604,17 @@ app.use((error,req,res,next)=>{
 (async()=>{
   try {
     await pool.query('SELECT 1');
+    const securityCategory = await pool.query(
+      "INSERT INTO course_categories(name,description) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET description=EXCLUDED.description RETURNING id",
+      ['Safety and Compliance','Occupational health, emergency, security-services and environmental awareness']
+    );
+    await pool.query(
+      "INSERT INTO courses(code,title,category_id,description,outcomes,entry_requirements,duration,delivery_modes,indicative_fee,accreditation_status,accrediting_body,is_published) VALUES($1,$2,$3,$4,$5,$6,$7,ARRAY['Contact','Practical'],NULL,$8,NULL,TRUE) ON CONFLICT(code) DO UPDATE SET title=EXCLUDED.title,category_id=EXCLUDED.category_id,description=EXCLUDED.description,outcomes=EXCLUDED.outcomes,entry_requirements=EXCLUDED.entry_requirements,duration=EXCLUDED.duration,delivery_modes=EXCLUDED.delivery_modes,accreditation_status=EXCLUDED.accreditation_status,is_published=TRUE,updated_at=NOW()",
+      ['SAF-SEC-041','Security Services and Guarding Fundamentals',securityCategory.rows[0].id,
+       'Introductory awareness of the security-services sector, professional conduct, access-control principles, communication, observation, incident reporting, emergency preparedness and compliance responsibilities. This foundational programme does not confer a PSIRA grade, registration or professional authorisation.',
+       ['Security-sector roles and responsibilities','Professional conduct, ethics and customer service','Access-control principles and visitor management awareness','Observation, communication and incident-recording awareness','Emergency preparedness and reporting responsibilities','PSIRA and sector-compliance awareness'],
+       'Open access','2 weeks','Non-accredited introductory awareness programme']
+    );
     app.listen(PORT,'0.0.0.0',()=>console.log('Litholi API listening on '+PORT));
   } catch(error) { console.error('API startup failed:',error); process.exit(1); }
 })();
