@@ -10,7 +10,7 @@
     "db:seed": "node src/seed.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": "24.x"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
