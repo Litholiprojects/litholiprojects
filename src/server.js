@@ -840,6 +840,22 @@ app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'
   await audit(req.user.id, 'admission.reviewed', 'admission', req.params.id, { status: req.body.status });
   res.json({ application: q.rows[0] });
 }));
+app.get('/api/admin/students', auth, roles('administrator','facilitator','assessor','finance'), wrap(async(req,res) => {
+  if(req.user.role==='finance'){
+    const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.is_active,u.created_at,sp.student_number
+      FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id
+      WHERE u.role='student' ORDER BY u.created_at DESC LIMIT 1000`);
+    return res.json({students:q.rows});
+  }
+  const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.role,u.is_active,u.created_at,
+    sp.student_number,sp.id_number,sp.date_of_birth,sp.gender,sp.address,sp.province,sp.municipality,
+    sp.nationality,sp.highest_qualification,sp.employment_status,sp.emergency_contact_name,
+    sp.emergency_contact_phone,sp.previous_training,sp.support_needs,sp.profile_complete,
+    (SELECT COUNT(*)::int FROM enrolments e WHERE e.student_id=u.id AND e.status='active') active_enrolments
+    FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    WHERE u.role='student' ORDER BY u.created_at DESC LIMIT 1000`);
+  res.json({students:q.rows});
+}));
 app.get('/api/admin/enrolments', auth, roles('administrator','facilitator','finance'), wrap(async(req,res) => {
   const q=await pool.query(`SELECT e.*,u.full_name student_name,u.email student_email,sp.student_number,
     c.title course_title,c.code course_code,a.reference admission_reference
