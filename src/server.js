@@ -384,10 +384,19 @@ app.post('/api/admin/bursaries', auth, roles('administrator'), wrap(async (req,r
   res.status(201).json({bursary:q.rows[0]});
 }));
 app.patch('/api/admin/bursaries/:id', auth, roles('administrator'), wrap(async (req,res) => {
-  if(!['draft','open','closed','awarded'].includes(req.body.status))return res.status(400).json({error:'Invalid bursary status.'});
-  const q=await pool.query("UPDATE bursaries SET status=$2,verified_at=CASE WHEN $2='open' THEN NOW() ELSE verified_at END,verified_by=CASE WHEN $2='open' THEN $3 ELSE verified_by END,updated_at=NOW() WHERE id=$1 RETURNING *",[req.params.id,req.body.status,req.user.id]);
+  const status=['draft','open','closed','awarded'].includes(req.body.status)?req.body.status:null;
+  if(!status)return res.status(400).json({error:'Invalid bursary status.'});
+  if(status==='open'){
+    const check=await pool.query('SELECT provider_id,external_url,closes_at,opens_at FROM bursaries WHERE id=$1',[req.params.id]);
+    if(!check.rowCount)return res.status(404).json({error:'Bursary not found.'});
+    const b=check.rows[0];
+    if(!b.provider_id||!b.external_url||!b.closes_at)return res.status(400).json({error:'Before publishing, add a named provider, official application URL and closing date.'});
+    if(new Date(b.closes_at)<new Date(new Date().toISOString().slice(0,10)))return res.status(400).json({error:'The closing date has already passed.'});
+    if(b.opens_at&&new Date(b.opens_at)>new Date(new Date().toISOString().slice(0,10)))return res.status(400).json({error:'This opportunity has not opened yet.'});
+  }
+  const q=await pool.query("UPDATE bursaries SET status=$2,verified_at=CASE WHEN $2='open' THEN NOW() ELSE verified_at END,verified_by=CASE WHEN $2='open' THEN $3 ELSE verified_by END,updated_at=NOW() WHERE id=$1 RETURNING *",[req.params.id,status,req.user.id]);
   if(!q.rowCount)return res.status(404).json({error:'Bursary not found.'});
-  await audit(req.user.id,'bursary.status_changed','bursary',req.params.id,{status:req.body.status});
+  await audit(req.user.id,'bursary.status_changed','bursary',req.params.id,{status});
   res.json({bursary:q.rows[0]});
 }));
 app.get('/api/admin/bursary-applications', auth, roles('administrator','finance'), wrap(async (req,res) => {
