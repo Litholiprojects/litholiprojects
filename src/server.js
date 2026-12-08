@@ -45,11 +45,19 @@ const businessDocsParser = multer({
   limits: { fileSize: 8 * 1024 * 1024, files: 8, fields: 120, fieldSize: 30000 }
 });
 const uploadBusinessDocuments = (req, res, next) => businessDocsParser.array('business_documents', 8)(req, res, error => {
-  if (!error) return next();
-  if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
-    return res.status(413).json({ error: 'Each supporting document must be 8 MB or smaller.' });
+  if (error) {
+    if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'Each supporting document must be 8 MB or smaller.' });
+    }
+    return res.status(400).json({ error: 'Upload no more than 8 supporting files.' });
   }
-  return res.status(400).json({ error: 'Upload no more than 8 supporting files.' });
+  // Multipart parsers represent a single repeated form field as a string;
+  // normalise checkbox fields so the API always receives arrays.
+  for (const key of ['support_needs','documents_available']) {
+    if (req.body[key] == null) req.body[key] = [];
+    else if (!Array.isArray(req.body[key])) req.body[key] = [req.body[key]];
+  }
+  next();
 });
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
