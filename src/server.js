@@ -482,17 +482,44 @@ app.post('/api/admin/jobs/:id/publish', auth, roles('administrator'), wrap(async
   if(!q.rowCount)return res.status(404).json({error:'Job opportunity not found.'});
   res.json({job:q.rows[0]});
 }));
-app.get('/api/admin/overview', auth, roles('administrator','finance'), wrap(async (req, res) => {
-  const [users,courses,admissions,bursaries,openBursaries,enrolments,payments] = await Promise.all([
+app.get('/api/admin/overview', auth, roles('administrator','finance','facilitator','assessor'), wrap(async (req, res) => {
+  const [
+    users,courses,admissions,bursaries,openBursaries,enrolments,payments,
+    students,applications,businessSupport,attendance,assessments,certificates,
+    invoices,jobs,jobApplications,employers,modules
+  ] = await Promise.all([
     pool.query('SELECT role,COUNT(*)::int count FROM users GROUP BY role'),
-    pool.query('SELECT COUNT(*)::int count FROM courses'),
-    pool.query('SELECT status,COUNT(*)::int count FROM admissions_applications GROUP BY status'),
-    pool.query('SELECT status,COUNT(*)::int count FROM bursary_applications GROUP BY status'),
+    pool.query('SELECT COUNT(*)::int count,COUNT(*) FILTER (WHERE is_published=TRUE)::int published FROM courses'),
+    pool.query('SELECT status,COUNT(*)::int count FROM admissions_applications GROUP BY status ORDER BY status'),
+    pool.query('SELECT status,COUNT(*)::int count FROM bursary_applications GROUP BY status ORDER BY status'),
     pool.query("SELECT COUNT(*)::int count FROM bursaries WHERE status='open' AND (closes_at IS NULL OR closes_at>=CURRENT_DATE)"),
-    pool.query('SELECT status,COUNT(*)::int count FROM enrolments GROUP BY status'),
-    pool.query("SELECT COALESCE(SUM(amount),0)::numeric(14,2) amount FROM payments WHERE status='recorded'")
+    pool.query('SELECT status,COUNT(*)::int count FROM enrolments GROUP BY status ORDER BY status'),
+    pool.query("SELECT COALESCE(SUM(amount),0)::numeric(14,2) amount FROM payments WHERE status='recorded'"),
+    pool.query("SELECT COUNT(*)::int count FROM users WHERE role='student'"),
+    pool.query('SELECT COUNT(*)::int count FROM admissions_applications'),
+    pool.query('SELECT status,COUNT(*)::int count FROM business_support_applications GROUP BY status ORDER BY status'),
+    pool.query('SELECT COUNT(*)::int sessions,(SELECT COUNT(*)::int FROM attendance_records) records FROM attendance_sessions'),
+    pool.query('SELECT COUNT(*)::int count FROM assessments'),
+    pool.query('SELECT COUNT(*)::int count FROM certificates WHERE status=\'issued\''),
+    pool.query("SELECT COUNT(*)::int count,COALESCE(SUM(i.amount-(SELECT COALESCE(SUM(p.amount),0) FROM payments p WHERE p.invoice_id=i.id AND p.status='recorded')),0)::numeric(14,2) outstanding FROM invoices i WHERE i.status NOT IN ('cancelled','paid')"),
+    pool.query("SELECT COUNT(*)::int count,COUNT(*) FILTER (WHERE status='published')::int published FROM job_opportunities"),
+    pool.query('SELECT COUNT(*)::int count FROM job_applications'),
+    pool.query("SELECT COUNT(*)::int count FROM users WHERE role='employer' AND is_active=TRUE"),
+    pool.query('SELECT COUNT(*)::int count FROM learning_modules')
   ]);
-  res.json({ users: users.rows, courses: courses.rows[0].count, admissions: admissions.rows, bursaryApplications: bursaries.rows, openBursaries: openBursaries.rows[0].count, enrolments: enrolments.rows, recordedPayments: payments.rows[0].amount });
+  res.json({
+    users:users.rows,courses:courses.rows[0].count,publishedCourses:courses.rows[0].published,
+    admissions:admissions.rows,admissionApplications:applications.rows[0].count,
+    bursaryApplications:bursaries.rows,openBursaries:openBursaries.rows[0].count,
+    enrolments:enrolments.rows,recordedPayments:payments.rows[0].amount,
+    students:students.rows[0].count,businessSupport:businessSupport.rows,
+    attendanceSessions:attendance.rows[0].sessions,attendanceRecords:attendance.rows[0].records,
+    assessments:assessments.rows[0].count,certificates:certificates.rows[0].count,
+    invoices:invoices.rows[0].count,outstandingInvoices:invoices.rows[0].outstanding,
+    jobs:jobs.rows[0].count,publishedJobs:jobs.rows[0].published,
+    jobApplications:jobApplications.rows[0].count,employers:employers.rows[0].count,
+    learningModules:modules.rows[0].count
+  });
 }));
 
 app.get('/api/admin/business-support-applications', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
@@ -726,6 +753,151 @@ app.post('/api/admin/announcements', auth, roles('administrator'), wrap(async(re
 app.get('/api/announcements', auth, wrap(async(req,res)=>{
   const q=await pool.query("SELECT title,body,created_at FROM announcements WHERE published=TRUE AND (audience='all' OR audience=$1) ORDER BY created_at DESC LIMIT 50",[req.user.role]);
   res.json({announcements:q.rows});
+}));
+
+
+
+// ---- System administration: learner records, delivery, quality and operations ----
+app.get('/api/admin/students', auth, roles('administrator','facilitator','assessor'), wrap(async (req,res) => {
+  const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.role,u.is_active,u.created_at,
+    sp.student_number,sp.id_number,sp.date_of_birth,sp.gender,sp.address,sp.province,sp.municipality,
+    sp.nationality,sp.highest_qualification,sp.employment_status,sp.emergency_contact_name,
+    sp.emergency_contact_phone,sp.previous_training,sp.support_needs,sp.profile_complete,
+    (SELECT COUNT(*)::int FROM enrolments e WHERE e.student_id=u.id AND e.status='active') active_enrolments
+    FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    WHERE u.role='student' ORDER BY u.created_at DESC LIMIT 1000`);
+  res.json({students:q.rows});
+}));
+app.get('/api/admin/enrolments', auth, roles('administrator','facilitator','finance'), wrap(async (req,res) => {
+  const q=await pool.query(`SELECT e.*,u.full_name student_name,u.email student_email,sp.student_number,
+    c.title course_title,c.code course_code,a.reference admission_reference
+    FROM enrolments e JOIN users u ON u.id=e.student_id JOIN courses c ON c.id=e.course_id
+    LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    LEFT JOIN admissions_applications a ON a.id=e.admission_application_id
+    ORDER BY e.created_at DESC`);
+  res.json({enrolments:q.rows});
+}));
+app.patch('/api/admin/enrolments/:id', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
+  const p=z.object({status:z.enum(['active','completed','withdrawn','deferred']),cohort:z.string().max(100).optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Choose a valid enrolment status.'});
+  const q=await pool.query('UPDATE enrolments SET status=$2,cohort=COALESCE($3,cohort) WHERE id=$1 RETURNING *',[req.params.id,p.data.status,p.data.cohort??null]);
+  if(!q.rowCount)return res.status(404).json({error:'Enrolment not found.'});
+  await audit(req.user.id,'enrolment.updated','enrolment',req.params.id,{status:p.data.status});
+  res.json({enrolment:q.rows[0]});
+}));
+app.get('/api/admin/attendance/sessions/:id/roster', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
+  const session=await pool.query('SELECT id,course_id,cohort,session_date,topic FROM attendance_sessions WHERE id=$1',[req.params.id]);
+  if(!session.rowCount)return res.status(404).json({error:'Attendance session not found.'});
+  const q=await pool.query(`SELECT u.id student_id,u.full_name,sp.student_number,ar.status,ar.notes
+    FROM enrolments e JOIN users u ON u.id=e.student_id
+    LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    LEFT JOIN attendance_records ar ON ar.session_id=$1 AND ar.student_id=u.id
+    WHERE e.course_id=$2 AND e.status='active' AND ($3::text IS NULL OR e.cohort=$3)
+    ORDER BY u.full_name`,[req.params.id,session.rows[0].course_id,session.rows[0].cohort||null]);
+  res.json({session:session.rows[0],roster:q.rows});
+}));
+app.get('/api/admin/assessments/:id/results', auth, roles('administrator','assessor','facilitator'), wrap(async(req,res) => {
+  const assessment=await pool.query('SELECT a.*,c.title course_title FROM assessments a JOIN courses c ON c.id=a.course_id WHERE a.id=$1',[req.params.id]);
+  if(!assessment.rowCount)return res.status(404).json({error:'Assessment not found.'});
+  const q=await pool.query(`SELECT u.id student_id,u.full_name,sp.student_number,r.mark,r.feedback,r.status result_status
+    FROM enrolments e JOIN users u ON u.id=e.student_id
+    LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    LEFT JOIN assessment_results r ON r.assessment_id=$1 AND r.student_id=u.id
+    WHERE e.course_id=$2 AND e.status IN ('active','completed')
+    ORDER BY u.full_name`,[req.params.id,assessment.rows[0].course_id]);
+  res.json({assessment:assessment.rows[0],results:q.rows});
+}));
+app.get('/api/admin/certificates', auth, roles('administrator','assessor','facilitator'), wrap(async(req,res) => {
+  const q=await pool.query(`SELECT c.*,u.full_name student_name,u.email student_email,sp.student_number,co.title course_title
+    FROM certificates c JOIN users u ON u.id=c.student_id JOIN courses co ON co.id=c.course_id
+    LEFT JOIN student_profiles sp ON sp.user_id=u.id ORDER BY c.created_at DESC`);
+  res.json({certificates:q.rows});
+}));
+app.patch('/api/admin/certificates/:id', auth, roles('administrator'), wrap(async(req,res) => {
+  if(req.body.status!=='revoked')return res.status(400).json({error:'Only certificate revocation is supported here.'});
+  const q=await pool.query("UPDATE certificates SET status='revoked' WHERE id=$1 AND status='issued' RETURNING id,certificate_number,status",[req.params.id]);
+  if(!q.rowCount)return res.status(404).json({error:'An active certificate was not found.'});
+  await audit(req.user.id,'certificate.revoked','certificate',req.params.id);
+  res.json({certificate:q.rows[0]});
+}));
+app.patch('/api/admin/courses/:id', auth, roles('administrator'), wrap(async(req,res) => {
+  const p=z.object({is_published:z.boolean().optional(),accreditation_status:z.string().max(100).optional(),accrediting_body:z.string().max(160).optional(),duration:z.string().max(100).optional()}).safeParse(req.body);
+  if(!p.success||Object.keys(p.data||{}).length===0)return res.status(400).json({error:'Provide a valid programme update.'});
+  const d=p.data;
+  const q=await pool.query('UPDATE courses SET is_published=COALESCE($2,is_published),accreditation_status=COALESCE($3,accreditation_status),accrediting_body=COALESCE($4,accrediting_body),duration=COALESCE($5,duration),updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,d.is_published??null,d.accreditation_status??null,d.accrediting_body??null,d.duration??null]);
+  if(!q.rowCount)return res.status(404).json({error:'Programme not found.'});
+  await audit(req.user.id,'course.updated','course',req.params.id,d);
+  res.json({course:q.rows[0]});
+}));
+app.patch('/api/admin/jobs/:id', auth, roles('administrator'), wrap(async(req,res) => {
+  const p=z.object({status:z.enum(['draft','published','closed'])}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Choose draft, published or closed.'});
+  const q=await pool.query('UPDATE job_opportunities SET status=$2 WHERE id=$1 RETURNING *',[req.params.id,p.data.status]);
+  if(!q.rowCount)return res.status(404).json({error:'Job opportunity not found.'});
+  await audit(req.user.id,'job.status_changed','job',req.params.id,{status:p.data.status});
+  res.json({job:q.rows[0]});
+}));
+app.get('/api/admin/job-applications', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
+  const q=await pool.query(`SELECT ja.*,j.title job_title,j.organisation,u.full_name student_name,u.email student_email,
+    sp.student_number FROM job_applications ja JOIN job_opportunities j ON j.id=ja.job_id
+    JOIN users u ON u.id=ja.student_id LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    ORDER BY ja.created_at DESC`);
+  res.json({applications:q.rows});
+}));
+app.patch('/api/admin/job-applications/:id', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
+  const allowed=['submitted','reviewing','shortlisted','interview','offered','declined'];
+  if(!allowed.includes(req.body.status))return res.status(400).json({error:'Choose a valid job-application status.'});
+  const q=await pool.query('UPDATE job_applications SET status=$2 WHERE id=$1 RETURNING *',[req.params.id,req.body.status]);
+  if(!q.rowCount)return res.status(404).json({error:'Job application not found.'});
+  await audit(req.user.id,'job_application.reviewed','job_application',req.params.id,{status:req.body.status});
+  res.json({application:q.rows[0]});
+}));
+app.get('/api/admin/employers', auth, roles('administrator'), wrap(async(req,res) => {
+  const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.is_active,u.created_at,
+    ep.organisation,ep.industry,ep.website,ep.contact_person,
+    (SELECT COUNT(*)::int FROM job_opportunities j WHERE j.employer_id=u.id) job_count
+    FROM users u LEFT JOIN employer_profiles ep ON ep.user_id=u.id
+    WHERE u.role='employer' ORDER BY u.created_at DESC`);
+  res.json({employers:q.rows});
+}));
+app.get('/api/admin/modules', auth, roles('administrator','facilitator','assessor'), wrap(async(req,res) => {
+  const q=await pool.query('SELECT m.*,c.title course_title FROM learning_modules m JOIN courses c ON c.id=m.course_id ORDER BY c.title,m.sequence_no');
+  res.json({modules:q.rows});
+}));
+app.post('/api/admin/modules', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
+  const p=z.object({course_id:z.coerce.number().int().positive(),title:z.string().min(3).max(180),description:z.string().max(1500).optional(),sequence_no:z.coerce.number().int().positive().default(1),learning_material_url:z.string().url().optional()}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Enter a valid course, module title and sequence number.'});
+  const d=p.data;
+  const q=await pool.query('INSERT INTO learning_modules(course_id,title,description,sequence_no,learning_material_url) VALUES($1,$2,$3,$4,$5) RETURNING *',[d.course_id,d.title,d.description||null,d.sequence_no,d.learning_material_url||null]);
+  await audit(req.user.id,'learning_module.created','learning_module',q.rows[0].id);
+  res.status(201).json({module:q.rows[0]});
+}));
+app.patch('/api/admin/modules/:id', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
+  const p=z.object({title:z.string().min(3).max(180).optional(),description:z.string().max(1500).optional(),sequence_no:z.coerce.number().int().positive().optional(),learning_material_url:z.string().url().optional()}).safeParse(req.body);
+  if(!p.success||Object.keys(p.data||{}).length===0)return res.status(400).json({error:'Provide valid module changes.'});
+  const d=p.data;
+  const q=await pool.query('UPDATE learning_modules SET title=COALESCE($2,title),description=COALESCE($3,description),sequence_no=COALESCE($4,sequence_no),learning_material_url=COALESCE($5,learning_material_url) WHERE id=$1 RETURNING *',[req.params.id,d.title??null,d.description??null,d.sequence_no??null,d.learning_material_url??null]);
+  if(!q.rowCount)return res.status(404).json({error:'Learning module not found.'});
+  await audit(req.user.id,'learning_module.updated','learning_module',req.params.id);
+  res.json({module:q.rows[0]});
+}));
+app.get('/api/admin/announcements', auth, roles('administrator'), wrap(async(req,res) => {
+  const q=await pool.query('SELECT a.*,u.full_name created_by_name FROM announcements a LEFT JOIN users u ON u.id=a.created_by ORDER BY a.created_at DESC');
+  res.json({announcements:q.rows});
+}));
+app.patch('/api/admin/announcements/:id', auth, roles('administrator'), wrap(async(req,res) => {
+  const p=z.object({published:z.boolean().optional(),title:z.string().min(3).max(180).optional(),body:z.string().min(5).max(5000).optional(),audience:z.string().max(60).optional()}).safeParse(req.body);
+  if(!p.success||Object.keys(p.data||{}).length===0)return res.status(400).json({error:'Provide valid announcement changes.'});
+  const d=p.data;
+  const q=await pool.query('UPDATE announcements SET published=COALESCE($2,published),title=COALESCE($3,title),body=COALESCE($4,body),audience=COALESCE($5,audience) WHERE id=$1 RETURNING *',[req.params.id,d.published??null,d.title??null,d.body??null,d.audience??null]);
+  if(!q.rowCount)return res.status(404).json({error:'Announcement not found.'});
+  await audit(req.user.id,'announcement.updated','announcement',req.params.id,d);
+  res.json({announcement:q.rows[0]});
+}));
+app.get('/api/admin/audit-logs', auth, roles('administrator'), wrap(async(req,res) => {
+  const limit=Math.min(300,Math.max(1,Number.parseInt(req.query.limit,10)||100));
+  const q=await pool.query('SELECT l.id,l.action,l.entity_type,l.entity_id,l.metadata,l.created_at,u.full_name actor_name,u.email actor_email FROM audit_logs l LEFT JOIN users u ON u.id=l.actor_id ORDER BY l.created_at DESC LIMIT $1',[limit]);
+  res.json({logs:q.rows});
 }));
 
 app.use((req,res)=>res.status(404).json({error:'API endpoint not found.'}));
