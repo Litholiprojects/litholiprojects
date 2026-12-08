@@ -62,6 +62,7 @@ const uploadBusinessDocuments = (req, res, next) => businessDocsParser.array('bu
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/business-support', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false }));
+app.use('/api/career-support', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
 const BUSINESS_INDUSTRIES = ["Agriculture, forestry and fishing","Mining and quarrying","Manufacturing and processing","Electricity, gas, utilities and renewable energy","Water, sanitation and waste services","Construction and built environment","Wholesale and retail trade","Transport, logistics and storage","Accommodation, tourism and travel","Food services, catering and hospitality","Information technology, software and telecommunications","Finance, insurance and fintech","Real estate and property services","Professional, scientific and technical services","Administrative and business support services","Education, training and childcare","Healthcare, medical and social care","Arts, culture, media and entertainment","Creative industries, fashion and textiles","Beauty, personal care and wellness","Automotive, machinery and equipment repairs","Security and safety services","Security, guarding and private security services","Cleaning, facilities and property maintenance","Environmental services and recycling","Community services, NGOs and cooperatives","E-commerce and online businesses","Other / mixed industry"];
 const BUSINESS_SUPPORT_STATUSES = ['new','contacted','consultation_booked','in_development','awaiting_external_decision','approved','established','closed'];
 
@@ -370,6 +371,63 @@ app.post('/api/business-support/apply', uploadBusinessDocuments, wrap(async (req
   await audit(null,'business_support.submitted','business_support_application',saved.rows[0].id,{reference,industry:d.industry,business_stage:d.business_stage,document_count:docs.length});
   res.status(201).json({ message:'Your business-support enquiry and supporting documents have been received. The Centre will review the information and contact you using your preferred contact method.', application:saved.rows[0], documents_uploaded:docs.length });
 }));
+
+app.post('/api/career-support/apply', uploadCv, wrap(async (req, res) => {
+  const services = req.body.services == null ? [] : (Array.isArray(req.body.services) ? req.body.services : [req.body.services]);
+  req.body.services = services;
+  const parsed = z.object({
+    full_name: z.string().min(2).max(120),
+    email: z.string().email().max(254),
+    phone: z.string().min(7).max(30),
+    location: z.string().min(2).max(150),
+    qualification: z.string().max(180).optional(),
+    field_of_study: z.string().max(160).optional(),
+    experience_level: z.string().min(2).max(100),
+    target_roles: z.string().min(2).max(300),
+    preferred_sectors: z.string().max(300).optional(),
+    preferred_locations: z.string().max(200).optional(),
+    services: z.array(z.string().min(2).max(100)).min(1).max(8),
+    additional_notes: z.string().max(1800).optional(),
+    privacy_consent: requiredConsent,
+    website_url: z.string().max(300).optional()
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error:'Complete your contact details, career goals, requested service and privacy consent before submitting.' });
+  const d = parsed.data;
+  if (d.website_url) return res.status(400).json({ error:'The enquiry could not be accepted.' });
+  const cv = validateCvUpload(req.file);
+  if (cv === false) return res.status(400).json({ error:'Upload a valid PDF, DOC or DOCX CV.' });
+  const { privacy_consent, website_url, ...details } = d;
+  const reference = ref('MKW');
+  const client = await pool.connect();
+  let saved;
+  try {
+    await client.query('BEGIN');
+    saved = await client.query(
+      'INSERT INTO career_support_requests(reference,full_name,email,phone,location,qualification,field_of_study,experience_level,target_roles,preferred_sectors,preferred_locations,services,additional_notes,privacy_consent_at,consent_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,NOW(),$14) RETURNING id,reference,status,created_at',
+      [reference,d.full_name,emailClean(d.email),d.phone,d.location,d.qualification||null,d.field_of_study||null,d.experience_level,d.target_roles,d.preferred_sectors||null,d.preferred_locations||null,JSON.stringify(d.services),d.additional_notes||null,'LGS-POPIA-2026-02']
+    );
+    if (cv) {
+      const sha256 = crypto.createHash('sha256').update(cv.buffer).digest('hex');
+      await client.query(
+        'INSERT INTO career_support_documents(request_id,original_filename,mime_type,file_size,sha256,file_data) VALUES($1,$2,$3,$4,$5,$6)',
+        [saved.rows[0].id,cv.originalFilename,cv.mimeType,cv.buffer.length,sha256,cv.buffer]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(null,'career_support.submitted','career_support_request',saved.rows[0].id,{reference,services:d.services,cv_uploaded:Boolean(cv)});
+  res.status(201).json({
+    message:'Your Makwande Careers enquiry has been received. The team will review your requirements and contact you using the details supplied.',
+    request:saved.rows[0],
+    cv_uploaded:Boolean(cv)
+  });
+}));
+
 app.get('/api/bursaries', wrap(async (req, res) => {
   const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email provider_email,p.contact_phone provider_phone FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.status='open' AND (b.closes_at IS NULL OR b.closes_at>=CURRENT_DATE) ORDER BY b.closes_at NULLS LAST,b.created_at DESC");
   res.json({ bursaries: q.rows });
@@ -756,6 +814,44 @@ app.get('/api/admin/overview', auth, roles('administrator','finance','facilitato
     jobApplications:jobApplications.rows[0].count,employers:employers.rows[0].count,
     learningModules:modules.rows[0].count
   });
+}));
+
+
+app.get('/api/admin/career-support', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
+  const q = await pool.query(`SELECT r.*,u.full_name reviewer_name,
+    d.id cv_document_id,d.original_filename cv_filename,d.file_size cv_file_size,d.uploaded_at cv_uploaded_at
+    FROM career_support_requests r
+    LEFT JOIN users u ON u.id=r.reviewed_by
+    LEFT JOIN career_support_documents d ON d.request_id=r.id
+    ORDER BY r.created_at DESC LIMIT 1000`);
+  res.json({ requests:q.rows });
+}));
+app.get('/api/admin/career-support/:id/cv', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
+  const q=await pool.query('SELECT original_filename,mime_type,file_size,file_data FROM career_support_documents WHERE request_id=$1',[req.params.id]);
+  if(!q.rowCount)return res.status(404).json({error:'No CV is attached to this career-support request.'});
+  const document=q.rows[0];
+  const filename=document.original_filename.replace(/[\\r\\n"]/g,'_');
+  await audit(req.user.id,'career_support.cv_downloaded','career_support_request',req.params.id,{filename});
+  res.setHeader('Content-Type',document.mime_type);
+  res.setHeader('Content-Length',String(document.file_size));
+  res.setHeader('Content-Disposition','attachment; filename="' + filename + '"');
+  res.setHeader('Cache-Control','private, no-store');
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.send(document.file_data);
+}));
+app.patch('/api/admin/career-support/:id', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
+  const parsed=z.object({
+    status:z.enum(['new','contacted','consultation_scheduled','awaiting_documents','cv_review','active_support','paused','placed','closed']),
+    reviewer_notes:z.string().max(3000).optional()
+  }).safeParse(req.body);
+  if(!parsed.success)return res.status(400).json({error:'Choose a valid career-support status.'});
+  const q=await pool.query(
+    'UPDATE career_support_requests SET status=$2,reviewer_notes=COALESCE($3,reviewer_notes),reviewed_by=$4,updated_at=NOW() WHERE id=$1 RETURNING id,reference,status,reviewer_notes,updated_at',
+    [req.params.id,parsed.data.status,parsed.data.reviewer_notes??null,req.user.id]
+  );
+  if(!q.rowCount)return res.status(404).json({error:'Career-support request not found.'});
+  await audit(req.user.id,'career_support.reviewed','career_support_request',req.params.id,{status:parsed.data.status});
+  res.json({request:q.rows[0]});
 }));
 
 app.get('/api/admin/business-support-applications', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
