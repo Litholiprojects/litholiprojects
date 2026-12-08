@@ -273,7 +273,7 @@ app.post('/api/admissions/apply', uploadCv, wrap(async (req, res) => {
     applicant_name:z.string().min(2).max(120), email:z.string().email(), phone:z.string().min(7).max(30),
     course_id:z.coerce.number().int().positive(), education_level:z.string().max(150).optional(),
     province:z.string().max(100).default('Eastern Cape'), address:z.string().max(300).optional(),
-    municipality:z.string().max(100).optional(), date_of_birth:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/).optional(),
+    municipality:z.string().max(100).optional(), date_of_birth:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     id_number:z.string().max(30).optional(), employment_status:z.string().max(80).optional(),
     emergency_contact_name:z.string().max(120).optional(), emergency_contact_phone:z.string().max(30).optional(),
     previous_training:z.string().max(1500).optional(), message:z.string().max(2000).optional(),
@@ -535,7 +535,7 @@ app.get('/api/admin/attendance/sessions', auth, roles('administrator','facilitat
 app.post('/api/admin/attendance/sessions', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
   const p=z.object({
     course_id:z.coerce.number().int().positive(),
-    session_date:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/),
+    session_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     cohort:z.string().max(100).optional(),
     topic:z.string().max(240).optional()
   }).safeParse(req.body);
@@ -580,7 +580,7 @@ app.post('/api/admin/assessments', auth, roles('administrator','assessor'), wrap
     course_id:z.coerce.number().int().positive(),
     title:z.string().min(3).max(180),
     description:z.string().max(3000).optional(),
-    due_date:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/).optional(),
+    due_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     max_mark:z.coerce.number().positive().max(100000)
   }).safeParse(req.body);
   if(!p.success)return res.status(400).json({error:'Provide a programme, assessment title and valid maximum mark.'});
@@ -618,7 +618,7 @@ app.post('/api/admin/invoices', auth, roles('administrator','finance'), wrap(asy
     student_id:z.coerce.number().int().positive(),
     description:z.string().min(3).max(240),
     amount:z.coerce.number().positive().max(10000000),
-    due_date:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/).optional()
+    due_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
   }).safeParse(req.body);
   if(!p.success)return res.status(400).json({error:'Provide a learner, description, positive amount and valid due date.'});
   const d=p.data;
@@ -662,7 +662,7 @@ app.post('/api/admin/bursaries', auth, roles('administrator'), wrap(async(req,re
     description:z.string().min(20).max(5000),
     provider_name:z.string().min(2).max(180),
     external_url:z.string().url().optional(),
-    closes_at:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/).optional(),
+    closes_at:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     funding_value:z.string().max(160).optional(),
     eligibility:z.array(z.string().max(300)).max(30).optional(),
     supported_fields:z.array(z.string().max(160)).max(50).optional(),
