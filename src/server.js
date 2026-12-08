@@ -556,11 +556,21 @@ app.get('/api/admin/users', auth, roles('administrator'), wrap(async (req, res) 
 }));
 app.patch('/api/admin/users/:id', auth, roles('administrator'), wrap(async (req, res) => {
   const parsed = z.object({ role: z.enum(['student','facilitator','assessor','administrator','finance','employer']).optional(), is_active: z.boolean().optional() }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid account change.' });
-  if (parsed.data.role !== undefined) await pool.query('UPDATE users SET role=$2,updated_at=NOW() WHERE id=$1', [req.params.id, parsed.data.role]);
-  if (parsed.data.is_active !== undefined) await pool.query('UPDATE users SET is_active=$2,updated_at=NOW() WHERE id=$1', [req.params.id, parsed.data.is_active]);
+  if (!parsed.success || Object.keys(parsed.data || {}).length === 0) return res.status(400).json({ error: 'Provide a valid account change.' });
+  const target = await pool.query('SELECT id,role,is_active FROM users WHERE id=$1',[req.params.id]);
+  if (!target.rowCount) return res.status(404).json({ error: 'User account not found.' });
+  const removesAdminAccess = target.rows[0].role === 'administrator' &&
+    ((parsed.data.role !== undefined && parsed.data.role !== 'administrator') || parsed.data.is_active === false);
+  if (String(req.params.id) === String(req.user.id) && removesAdminAccess) {
+    return res.status(409).json({ error: 'You cannot remove your own active administrator access.' });
+  }
+  if (removesAdminAccess) {
+    const otherAdmins = await pool.query("SELECT COUNT(*)::int count FROM users WHERE role='administrator' AND is_active=TRUE AND id<>$1",[req.params.id]);
+    if (otherAdmins.rows[0].count < 1) return res.status(409).json({ error: 'At least one other active administrator must remain on the system.' });
+  }
+  const q = await pool.query('UPDATE users SET role=COALESCE($2,role),is_active=COALESCE($3,is_active),updated_at=NOW() WHERE id=$1 RETURNING id,full_name,email,role,is_active', [req.params.id, parsed.data.role ?? null, parsed.data.is_active ?? null]);
   await audit(req.user.id, 'user.updated', 'user', req.params.id, parsed.data);
-  res.json({ message: 'User updated.' });
+  res.json({ user:q.rows[0], message: 'User updated.' });
 }));
 app.get('/api/admin/admissions', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
   const q = await pool.query('SELECT a.*,c.title course_title,i.invoice_number application_fee_invoice,i.amount application_fee_amount,i.status application_fee_status,d.id cv_document_id,d.original_filename cv_filename,d.file_size cv_file_size,d.uploaded_at cv_uploaded_at FROM admissions_applications a LEFT JOIN courses c ON c.id=a.course_id LEFT JOIN invoices i ON i.admission_application_id=a.id LEFT JOIN application_documents d ON d.admission_application_id=a.id AND d.document_type=\'cv\' ORDER BY a.created_at DESC LIMIT 1000');
