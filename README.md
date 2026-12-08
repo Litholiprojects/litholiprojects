@@ -9,7 +9,8 @@ Institutional API and PostgreSQL data model for Litholi Global Spark Centre (Pty
 - Secure sign-in, password hashing, JWT sessions and role-based access.
 - 40 seeded programme outlines across nine learning divisions.
 - Public programme catalogue, search and application submission.
-- Admissions workflow and administrator review statuses.
+- Admissions workflow with optional CV upload, secure PostgreSQL storage, administrator CV download and application-linked document records.
+- Administrator review statuses and application-linked document visibility.
 - Bursary and scholarship provider records, eligibility, published opportunities, learner applications and review.
 - Student dashboard, learner profile editing, enrolments and learning progress.
 - Administrator, facilitator, assessor, finance, employer and student roles.
@@ -53,7 +54,8 @@ Use the one-time setup flow exposed by the frontend. The service's `ADMIN_BOOTST
 - Bursary opportunities must be verified with the funding provider, official route, eligibility, coverage and closing date before publication.
 - Application-fee invoices are generated automatically. Payments are recorded manually by authorised finance/administrator users; no online payment processor is connected. Registration fees and tuition fees remain separate charges.
 - Certificate records and the verification API are implemented. Branded PDF generation and QR image rendering remain a subsequent integration.
-- Learner document storage, secure document review, password recovery, verified email delivery and external SMS notifications remain additional production integrations.
+- Learner CV files submitted through admissions are stored in PostgreSQL and linked to the application reference; only authorised administrator and facilitator accounts can download them. Antivirus scanning, a formal document-retention schedule and periodic access reviews should be completed before broad live use.
+- Password recovery, verified email delivery and external SMS notifications remain additional production integrations.
 - The system must undergo security and POPIA review, role-permission checks, backup/restore testing and full end-to-end learner journey testing before processing real personal records at scale.
 
 ## Main API groups

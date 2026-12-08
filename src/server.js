@@ -7,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const { Pool } = require('pg');
+const multer = require('multer');
 const { z } = require('zod');
 
 if (!process.env.DATABASE_URL || !process.env.JWT_SECRET) {
@@ -27,6 +28,17 @@ app.use(helmet());
 const allowedOrigins = (process.env.CORS_ORIGIN || '').split(',').map(value => value.trim()).filter(Boolean);
 app.use(cors({ origin: (origin, callback) => { if (!origin || !allowedOrigins.length || allowedOrigins.includes(origin)) return callback(null, true); return callback(new Error('Origin is not allowed by CORS.')); }, credentials: true }));
 app.use(express.json({ limit: '1mb' }));
+const cvMultipartParser = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 80, fieldSize: 30000 }
+});
+const uploadCv = (req, res, next) => cvMultipartParser.single('cv')(req, res, error => {
+  if (!error) return next();
+  if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'Your CV must be 8 MB or smaller.' });
+  }
+  return res.status(400).json({ error: 'Upload one CV only. Accepted formats are PDF, DOC or DOCX.' });
+});
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/admissions', rateLimit({ windowMs: 60 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
 app.use('/api/business-support', rateLimit({ windowMs: 60 * 60 * 1000, limit: 8, standardHeaders: true, legacyHeaders: false }));
@@ -37,6 +49,37 @@ const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch
 const ref = prefix => prefix + '-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
 const APPLICATION_FEE = 250;
 const emailClean = value => String(value || '').trim().toLowerCase();
+const formBoolean = value => value === true || value === 'true' || value === 'on';
+const optionalBoolean = z.preprocess(formBoolean, z.boolean());
+const requiredConsent = z.preprocess(formBoolean, z.literal(true));
+
+const validateCvUpload = file => {
+  if (!file) return null;
+  const rawName = String(file.originalname || 'CV');
+  const baseName = rawName.split(/[\\/]/).pop() || 'CV';
+  const extension = (baseName.toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1];
+  const buffer = file.buffer;
+  let mimeType = null;
+  if (extension === 'pdf' && buffer.subarray(0, 5).toString('ascii') === '%PDF-') {
+    mimeType = 'application/pdf';
+  } else if (extension === 'docx' && buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b) {
+    mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  } else if (extension === 'doc' && buffer.subarray(0, 8).equals(Buffer.from([0xD0,0xCF,0x11,0xE0,0xA1,0xB1,0x1A,0xE1]))) {
+    mimeType = 'application/msword';
+  }
+  if (!mimeType) return false;
+  const originalFilename = baseName.replace(/[\r\n"]/g, '_').replace(/[^\p{L}\p{N}._ -]/gu, '_').slice(0, 180) || ('CV.' + extension);
+  return { originalFilename, mimeType, buffer };
+};
+const saveApplicationCv = async (client, applicationId, cv) => {
+  if (!cv) return false;
+  const sha256 = crypto.createHash('sha256').update(cv.buffer).digest('hex');
+  await client.query(
+    'INSERT INTO application_documents(admission_application_id,document_type,original_filename,mime_type,file_size,sha256,file_data) VALUES($1,$2,$3,$4,$5,$6,$7)',
+    [applicationId, 'cv', cv.originalFilename, cv.mimeType, cv.buffer.length, sha256, cv.buffer]
+  );
+  return true;
+};
 const roles = (...allowed) => (req, res, next) => {
   if (!req.user || !allowed.includes(req.user.role)) return res.status(403).json({ error: 'You do not have permission to perform this action.' });
   next();
@@ -66,7 +109,7 @@ app.get('/api/meta', wrap(async (req, res) => {
   res.json({ institution: 'Litholi Global Spark Centre (Pty) Ltd', established: 2022, location: 'Kwa Sandile, Tozane, Engcobo, Eastern Cape, South Africa', publishedCourses: q.rows[0].count, version: '1.0.0' });
 }));
 
-app.post('/api/auth/register', wrap(async (req, res) => {
+app.post('/api/auth/register', uploadCv, wrap(async (req, res) => {
   const parsed = z.object({
     full_name: z.string().min(2).max(120), email: z.string().email(),
     password: z.string().min(12).max(128), phone: z.string().min(7).max(30),
@@ -78,11 +121,13 @@ app.post('/api/auth/register', wrap(async (req, res) => {
     emergency_contact_name: z.string().max(120).optional(), emergency_contact_phone: z.string().max(30).optional(),
     previous_training: z.string().max(1500).optional(), support_needs: z.string().max(1000).optional(),
     course_id: z.coerce.number().int().positive(), motivation: z.string().max(2000).optional(),
-    funding_required: z.boolean().default(false), funding_notes: z.string().max(1000).optional(),
-    application_fee_acknowledged: z.literal(true), privacy_consent: z.literal(true)
+    funding_required: optionalBoolean, funding_notes: z.string().max(1000).optional(),
+    application_fee_acknowledged: requiredConsent, privacy_consent: requiredConsent
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Complete all required learner details, select a programme, acknowledge the compulsory R250 application fee and accept the privacy notice.', details: parsed.error.flatten() });
   const d = parsed.data;
+  const cv = validateCvUpload(req.file);
+  if (req.file && !cv) return res.status(400).json({ error: 'The CV must be a valid PDF, DOC or DOCX file.' });
   const course = await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE', [d.course_id]);
   if (!course.rowCount) return res.status(400).json({ error: 'The selected programme is not available.' });
   const client = await pool.connect();
@@ -96,11 +141,12 @@ app.post('/api/auth/register', wrap(async (req, res) => {
     const applicationReference = ref('ADM');
     const application = await client.query("INSERT INTO admissions_applications(reference,student_id,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,gender,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW(),$21,'awaiting_application_fee') RETURNING id,reference,status,created_at",
       [applicationReference,created.rows[0].id,d.full_name,emailClean(d.email),d.phone,d.course_id,d.highest_qualification,d.province,d.motivation||null,d.date_of_birth||null,d.id_number||null,d.gender||null,d.address,d.municipality,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
+    await saveApplicationCv(client, application.rows[0].id, cv);
     const applicationFeeInvoice = await client.query('INSERT INTO invoices(invoice_number,student_id,admission_application_id,description,amount) VALUES($1,$2,$3,$4,$5) RETURNING invoice_number,description,amount,currency,status,created_at', [ref('INV'),created.rows[0].id,application.rows[0].id,'Compulsory application fee for '+applicationReference,APPLICATION_FEE]);
     await client.query('COMMIT');
     await audit(created.rows[0].id,'student.registered','student',created.rows[0].id,{application_reference:applicationReference,application_fee_invoice:applicationFeeInvoice.rows[0].invoice_number,application_fee_amount:APPLICATION_FEE});
     const token = jwt.sign({ sub: created.rows[0].id }, process.env.JWT_SECRET, { expiresIn: '12h' });
-    res.status(201).json({ token, user: { ...created.rows[0], student_number: studentNumber }, application: application.rows[0], application_fee_invoice: applicationFeeInvoice.rows[0] });
+    res.status(201).json({ token, user: { ...created.rows[0], student_number: studentNumber }, application: application.rows[0], application_fee_invoice: applicationFeeInvoice.rows[0], cv_uploaded: Boolean(cv) });
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists.' });
@@ -177,7 +223,7 @@ app.get('/api/courses/:id', wrap(async (req, res) => {
   if (!q.rowCount) return res.status(404).json({ error: 'Course not found.' });
   res.json({ course: q.rows[0] });
 }));
-app.post('/api/admissions/apply', wrap(async (req, res) => {
+app.post('/api/admissions/apply', uploadCv, wrap(async (req, res) => {
   const parsed = z.object({
     applicant_name:z.string().min(2).max(120), email:z.string().email(), phone:z.string().min(7).max(30),
     course_id:z.coerce.number().int().positive(), education_level:z.string().max(150).optional(),
@@ -186,11 +232,13 @@ app.post('/api/admissions/apply', wrap(async (req, res) => {
     id_number:z.string().max(30).optional(), employment_status:z.string().max(80).optional(),
     emergency_contact_name:z.string().max(120).optional(), emergency_contact_phone:z.string().max(30).optional(),
     previous_training:z.string().max(1500).optional(), message:z.string().max(2000).optional(),
-    funding_required:z.boolean().default(false), funding_notes:z.string().max(1000).optional(),
-    application_fee_acknowledged:z.literal(true), privacy_consent:z.literal(true)
+    funding_required:optionalBoolean, funding_notes:z.string().max(1000).optional(),
+    application_fee_acknowledged:requiredConsent, privacy_consent:requiredConsent
   }).safeParse(req.body);
   if(!parsed.success)return res.status(400).json({error:'Please complete the required details, select a programme, acknowledge the compulsory R250 application fee and accept the privacy notice.',details:parsed.error.flatten()});
   const d=parsed.data;
+  const cv=validateCvUpload(req.file);
+  if(req.file && !cv)return res.status(400).json({error:'The CV must be a valid PDF, DOC or DOCX file.'});
   const course=await pool.query('SELECT id FROM courses WHERE id=$1 AND is_published=TRUE',[d.course_id]);
   if(!course.rowCount)return res.status(400).json({error:'The selected programme is not available.'});
   const client=await pool.connect();
@@ -198,11 +246,12 @@ app.post('/api/admissions/apply', wrap(async (req, res) => {
     await client.query('BEGIN');
     const application=await client.query("INSERT INTO admissions_applications(reference,applicant_name,email,phone,course_id,education_level,province,message,date_of_birth,id_number,address,municipality,employment_status,emergency_contact_name,emergency_contact_phone,previous_training,funding_required,funding_notes,privacy_consent_at,consent_version,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW(),$19,'awaiting_application_fee') RETURNING id,reference,status,created_at",
       [ref('ADM'),d.applicant_name,emailClean(d.email),d.phone,d.course_id,d.education_level||null,d.province,d.message||null,d.date_of_birth||null,d.id_number||null,d.address||null,d.municipality||null,d.employment_status||null,d.emergency_contact_name||null,d.emergency_contact_phone||null,d.previous_training||null,d.funding_required,d.funding_notes||null,'LGS-POPIA-2026-01']);
+    await saveApplicationCv(client, application.rows[0].id, cv);
     const invoice=await client.query('INSERT INTO invoices(invoice_number,student_id,admission_application_id,description,amount) VALUES($1,NULL,$2,$3,$4) RETURNING invoice_number,description,amount,currency,status,created_at',
       [ref('INV'),application.rows[0].id,'Compulsory application fee for '+application.rows[0].reference,APPLICATION_FEE]);
     await client.query('COMMIT');
     await audit(null,'admission.submitted','admission',application.rows[0].id,{application_reference:application.rows[0].reference,application_fee_invoice:invoice.rows[0].invoice_number,application_fee_amount:APPLICATION_FEE});
-    res.status(201).json({message:'Application created. A compulsory R250 application-fee invoice has been issued. The application will move to review once payment is recorded.',application:application.rows[0],application_fee_invoice:invoice.rows[0]});
+    res.status(201).json({message:'Application created. A compulsory R250 application-fee invoice has been issued. The application will move to review once payment is recorded.',application:application.rows[0],application_fee_invoice:invoice.rows[0],cv_uploaded:Boolean(cv)});
   }catch(error){await client.query('ROLLBACK');throw error;}
   finally{client.release();}
 }));
@@ -418,8 +467,24 @@ app.patch('/api/admin/users/:id', auth, roles('administrator'), wrap(async (req,
   res.json({ message: 'User updated.' });
 }));
 app.get('/api/admin/admissions', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
-  const q = await pool.query('SELECT a.*,c.title course_title,i.invoice_number application_fee_invoice,i.amount application_fee_amount,i.status application_fee_status FROM admissions_applications a LEFT JOIN courses c ON c.id=a.course_id LEFT JOIN invoices i ON i.admission_application_id=a.id ORDER BY a.created_at DESC LIMIT 1000');
+  const q = await pool.query('SELECT a.*,c.title course_title,i.invoice_number application_fee_invoice,i.amount application_fee_amount,i.status application_fee_status,d.id cv_document_id,d.original_filename cv_filename,d.file_size cv_file_size,d.uploaded_at cv_uploaded_at FROM admissions_applications a LEFT JOIN courses c ON c.id=a.course_id LEFT JOIN invoices i ON i.admission_application_id=a.id LEFT JOIN application_documents d ON d.admission_application_id=a.id AND d.document_type=\'cv\' ORDER BY a.created_at DESC LIMIT 1000');
   res.json({ applications: q.rows });
+}));
+app.get('/api/admin/admissions/:id/cv', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
+  const q = await pool.query(
+    'SELECT original_filename,mime_type,file_size,file_data FROM application_documents WHERE admission_application_id=$1 AND document_type=$2',
+    [req.params.id, 'cv']
+  );
+  if (!q.rowCount) return res.status(404).json({ error: 'No CV is attached to this application.' });
+  const document = q.rows[0];
+  const filename = document.original_filename.replace(/[\r\n"]/g, '_');
+  await audit(req.user.id, 'admission.cv_downloaded', 'admission', req.params.id, { filename });
+  res.setHeader('Content-Type', document.mime_type);
+  res.setHeader('Content-Length', String(document.file_size));
+  res.setHeader('Content-Disposition', 'attachment; filename="' + filename + '"');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(document.file_data);
 }));
 app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
   const allowed = ['under_review','shortlisted','accepted','waitlisted','declined','enrolled'];

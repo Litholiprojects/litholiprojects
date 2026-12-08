@@ -90,3 +90,25 @@ CREATE TABLE IF NOT EXISTS business_support_applications (
 CREATE INDEX IF NOT EXISTS idx_business_support_created ON business_support_applications(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_business_support_status ON business_support_applications(status);
 CREATE INDEX IF NOT EXISTS idx_business_support_industry ON business_support_applications(industry);
+
+
+-- Private CV files attached to admissions records. Files are stored in PostgreSQL,
+-- not the web service filesystem, so deploys do not discard submitted documents.
+CREATE TABLE IF NOT EXISTS application_documents (
+  id BIGSERIAL PRIMARY KEY,
+  admission_application_id BIGINT NOT NULL REFERENCES admissions_applications(id) ON DELETE CASCADE,
+  document_type TEXT NOT NULL DEFAULT 'cv' CHECK (document_type = 'cv'),
+  original_filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL CHECK (mime_type IN (
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  )),
+  file_size INTEGER NOT NULL CHECK (file_size BETWEEN 1 AND 8388608),
+  sha256 CHAR(64) NOT NULL,
+  file_data BYTEA NOT NULL,
+  uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (admission_application_id, document_type)
+);
+CREATE INDEX IF NOT EXISTS idx_application_documents_admission
+  ON application_documents(admission_application_id);
