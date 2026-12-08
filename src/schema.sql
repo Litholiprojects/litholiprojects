@@ -134,3 +134,51 @@ CREATE TABLE IF NOT EXISTS business_support_documents (
 );
 CREATE INDEX IF NOT EXISTS idx_business_support_documents_application
   ON business_support_documents(application_id);
+
+
+-- Makwande Careers job application assistance intake, temporarily hosted by Litholi.
+CREATE TABLE IF NOT EXISTS career_support_requests (
+  id BIGSERIAL PRIMARY KEY,
+  reference TEXT NOT NULL UNIQUE,
+  full_name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  location TEXT NOT NULL,
+  qualification TEXT,
+  field_of_study TEXT,
+  experience_level TEXT NOT NULL,
+  target_roles TEXT NOT NULL,
+  preferred_sectors TEXT,
+  preferred_locations TEXT,
+  services JSONB NOT NULL DEFAULT '[]'::jsonb,
+  additional_notes TEXT,
+  status TEXT NOT NULL DEFAULT 'new'
+    CHECK (status IN ('new','contacted','consultation_scheduled','awaiting_documents','cv_review','active_support','paused','placed','closed')),
+  reviewer_notes TEXT,
+  reviewed_by BIGINT REFERENCES users(id),
+  privacy_consent_at TIMESTAMPTZ NOT NULL,
+  consent_version TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_career_support_created ON career_support_requests(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_career_support_status ON career_support_requests(status);
+CREATE INDEX IF NOT EXISTS idx_career_support_email ON career_support_requests(email);
+
+-- Optional CV files are stored privately and linked to the assistance request.
+CREATE TABLE IF NOT EXISTS career_support_documents (
+  id BIGSERIAL PRIMARY KEY,
+  request_id BIGINT NOT NULL REFERENCES career_support_requests(id) ON DELETE CASCADE,
+  original_filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL CHECK (mime_type IN (
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  )),
+  file_size INTEGER NOT NULL CHECK (file_size BETWEEN 1 AND 8388608),
+  sha256 CHAR(64) NOT NULL,
+  file_data BYTEA NOT NULL,
+  uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_career_support_documents_request ON career_support_documents(request_id);
