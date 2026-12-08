@@ -193,11 +193,11 @@ app.post('/api/admissions/apply', wrap(async (req, res) => {
 }));
 
 app.get('/api/bursaries', wrap(async (req, res) => {
-  const q = await pool.query("SELECT b.*,p.name provider_name FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.status='open' AND (b.closes_at IS NULL OR b.closes_at>=CURRENT_DATE) ORDER BY b.closes_at NULLS LAST,b.created_at DESC");
+  const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email provider_email,p.contact_phone provider_phone FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.status='open' AND (b.closes_at IS NULL OR b.closes_at>=CURRENT_DATE) ORDER BY b.closes_at NULLS LAST,b.created_at DESC");
   res.json({ bursaries: q.rows });
 }));
 app.get('/api/bursaries/:id', wrap(async (req, res) => {
-  const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.id=$1 AND b.status='open'", [req.params.id]);
+  const q = await pool.query("SELECT b.*,p.name provider_name,p.website provider_website,p.contact_email provider_email,p.contact_phone provider_phone FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id WHERE b.id=$1 AND b.status='open'", [req.params.id]);
   if (!q.rowCount) return res.status(404).json({ error: 'This bursary is not currently open.' });
   res.json({ bursary: q.rows[0] });
 }));
