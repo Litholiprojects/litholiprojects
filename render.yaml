@@ -3,6 +3,7 @@ databases:
     databaseName: litholi_platform
     user: litholi_app
     plan: 0.1c-256mb
+    diskSizeGB: 1
     region: frankfurt
     postgresMajorVersion: "16"
 
@@ -30,7 +31,5 @@ services:
         value: https://litholi-global-spark-centre.onrender.com
       - key: PUBLIC_APP_URL
         value: https://litholi-global-spark-centre.onrender.com
-      - key: ADMIN_EMAIL
-        value: info@litholiprojects.co.za
-      - key: ADMIN_PASSWORD
-        sync: false
+      - key: ADMIN_BOOTSTRAP_TOKEN
+        generateValue: true
