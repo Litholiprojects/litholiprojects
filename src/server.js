@@ -95,8 +95,8 @@ const saveApplicationCv = async (client, applicationId, cv) => {
 
 const validateBusinessDocument = file => {
   const rawName = String(file.originalname || 'supporting-document');
-  const baseName = rawName.split(/[\\\\/]/).pop() || 'supporting-document';
-  const extension = (baseName.toLowerCase().match(/\\.([a-z0-9]+)$/) || [])[1];
+  const baseName = rawName.split('/').pop().split(String.fromCharCode(92)).pop() || 'supporting-document';
+  const extension = baseName.toLowerCase().split('.').pop();
   const buffer = file.buffer;
   let mimeType = null;
   if (extension === 'pdf' && buffer.subarray(0, 5).toString('ascii') === '%PDF-') mimeType = 'application/pdf';
@@ -105,7 +105,7 @@ const validateBusinessDocument = file => {
   else if (extension === 'png' && buffer.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A]))) mimeType = 'image/png';
   else if (['jpg','jpeg'].includes(extension) && buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) mimeType = 'image/jpeg';
   if (!mimeType) return false;
-  const originalFilename = baseName.replace(/[\\r\\n"]/g, '_').replace(/[^\\p{L}\\p{N}._ -]/gu, '_').slice(0, 180) || ('document.' + extension);
+  const originalFilename = baseName.replaceAll(String.fromCharCode(13), '_').replaceAll(String.fromCharCode(10), '_').replaceAll('"', '_').slice(0, 180) || ('document.' + extension);
   return { originalFilename, mimeType, buffer };
 };
 const saveBusinessDocuments = async (client, applicationId, documents) => {
@@ -582,7 +582,7 @@ app.get('/api/admin/admissions/:id/cv', auth, roles('administrator','facilitator
   res.send(document.file_data);
 }));
 app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'), wrap(async (req, res) => {
-  const allowed = ['under_review','shortlisted','accepted','waitlisted','declined','enrolled'];
+  const allowed = ['received','under_review','shortlisted','accepted','waitlisted','declined','enrolled'];
   if (!allowed.includes(req.body.status)) return res.status(400).json({ error: 'Invalid application status.' });
   const existing = await pool.query('SELECT id,status FROM admissions_applications WHERE id=$1',[req.params.id]);
   if (!existing.rowCount) return res.status(404).json({ error: 'Application not found.' });
@@ -590,7 +590,7 @@ app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'
     const fee = await pool.query("SELECT status FROM invoices WHERE admission_application_id=$1 ORDER BY created_at DESC LIMIT 1",[req.params.id]);
     if (!fee.rowCount || fee.rows[0].status !== 'paid') return res.status(409).json({ error: 'The compulsory R250 application fee must be recorded as paid before this application can move into admissions review.' });
   }
-  const q = await pool.query('UPDATE admissions_applications SET status=$2,reviewer_notes=$3,reviewed_by=$4,updated_at=NOW() WHERE id=$1 RETURNING *', [req.params.id, req.body.status, req.body.reviewer_notes || null, req.user.id]);
+  const q = await pool.query('UPDATE admissions_applications SET status=$2,reviewer_notes=COALESCE($3,reviewer_notes),reviewed_by=$4,updated_at=NOW() WHERE id=$1 RETURNING *', [req.params.id, req.body.status, req.body.reviewer_notes || null, req.user.id]);
   await audit(req.user.id, 'admission.reviewed', 'admission', req.params.id, { status: req.body.status });
   res.json({ application: q.rows[0] });
 }));
