@@ -606,201 +606,39 @@ app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'
   res.json({ application: q.rows[0] });
 }));
 app.post('/api/admin/enrolments', auth, roles('administrator'), wrap(async (req, res) => {
-  const parsed = z.object({ student_id: z.coerce.number().int().positive(), course_id: z.coerce.number().int().positive(), cohort: z.string().max(100).optional(), start_date: z.string().optional(), expected_end_date: z.string().optional() }).safeParse(req.body);
+  const parsed = z.object({
+    student_id: z.coerce.number().int().positive(),
+    course_id: z.coerce.number().int().positive(),
+    admission_application_id: z.preprocess(value => value === '' || value == null ? undefined : value, z.coerce.number().int().positive().optional()),
+    cohort: z.string().max(100).optional(),
+    start_date: z.string().optional(),
+    expected_end_date: z.string().optional()
+  }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid enrolment.' });
   const d = parsed.data;
-  const q = await pool.query('INSERT INTO enrolments(student_id,course_id,cohort,start_date,expected_end_date) VALUES($1,$2,$3,$4,$5) RETURNING *', [d.student_id,d.course_id,d.cohort || null,d.start_date || null,d.expected_end_date || null]);
-  await audit(req.user.id, 'enrolment.created', 'enrolment', q.rows[0].id);
-  res.status(201).json({ enrolment: q.rows[0] });
-}));
-app.get('/api/admin/courses', auth, roles('administrator','facilitator','assessor'), wrap(async (req, res) => {
-  const q = await pool.query('SELECT c.*,cc.name category FROM courses c LEFT JOIN course_categories cc ON cc.id=c.category_id ORDER BY cc.name,c.title');
-  res.json({ courses: q.rows });
-}));
-app.post('/api/admin/courses', auth, roles('administrator'), wrap(async (req, res) => {
-  const parsed = z.object({ code:z.string().min(3).max(30),title:z.string().min(3),category:z.string().min(2),description:z.string().min(20),outcomes:z.array(z.string()).optional(),entry_requirements:z.string().optional(),duration:z.string().optional(),indicative_fee:z.coerce.number().nonnegative().optional(),accreditation_status:z.string().optional(),accrediting_body:z.string().optional(),is_published:z.boolean().optional() }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error:'Invalid course details.',details:parsed.error.flatten() });
-  const d=parsed.data;
-  const cat=await pool.query('INSERT INTO course_categories(name) VALUES($1) ON CONFLICT(name) DO UPDATE SET name=EXCLUDED.name RETURNING id',[d.category]);
-  const q=await pool.query('INSERT INTO courses(code,title,category_id,description,outcomes,entry_requirements,duration,indicative_fee,accreditation_status,accrediting_body,is_published) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *',[d.code,d.title,cat.rows[0].id,d.description,d.outcomes||[],d.entry_requirements||null,d.duration||null,d.indicative_fee??null,d.accreditation_status||'Not yet confirmed',d.accrediting_body||null,d.is_published??false]);
-  await audit(req.user.id,'course.created','course',q.rows[0].id);
-  res.status(201).json({course:q.rows[0]});
-}));
-app.get('/api/admin/bursaries', auth, roles('administrator','finance'), wrap(async (req,res) => {
-  const q=await pool.query('SELECT b.*,p.name provider_name FROM bursaries b LEFT JOIN bursary_providers p ON p.id=b.provider_id ORDER BY b.created_at DESC');
-  res.json({bursaries:q.rows});
-}));
-app.post('/api/admin/bursaries', auth, roles('administrator'), wrap(async (req,res) => {
-  const parsed=z.object({title:z.string().min(3),description:z.string().min(20),provider_name:z.string().optional(),eligibility:z.array(z.string()).optional(),supported_fields:z.array(z.string()).optional(),coverage:z.array(z.string()).optional(),funding_value:z.string().optional(),study_level:z.array(z.string()).optional(),province:z.array(z.string()).optional(),opens_at:z.string().optional(),closes_at:z.string().optional(),external_url:z.string().url().optional(),application_instructions:z.string().optional(),status:z.enum(['draft','open','closed']).default('draft')}).safeParse(req.body);
-  if(!parsed.success)return res.status(400).json({error:'Invalid bursary details.',details:parsed.error.flatten()});
-  const d=parsed.data;
-  let provider=null;
-  if(d.provider_name)provider=await pool.query('INSERT INTO bursary_providers(name) VALUES($1) ON CONFLICT(name) DO UPDATE SET name=EXCLUDED.name RETURNING id',[d.provider_name]);
-  const q=await pool.query("INSERT INTO bursaries(provider_id,title,description,eligibility,supported_fields,coverage,funding_value,study_level,province,opens_at,closes_at,external_url,application_instructions,status,verified_at,verified_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $14='open' THEN NOW() END,CASE WHEN $14='open' THEN $15 END) RETURNING *",[provider?provider.rows[0].id:null,d.title,d.description,d.eligibility||[],d.supported_fields||[],d.coverage||[],d.funding_value||null,d.study_level||[],d.province||[],d.opens_at||null,d.closes_at||null,d.external_url||null,d.application_instructions||null,d.status,req.user.id]);
-  await audit(req.user.id,'bursary.created','bursary',q.rows[0].id);
-  res.status(201).json({bursary:q.rows[0]});
-}));
-app.patch('/api/admin/bursaries/:id', auth, roles('administrator'), wrap(async (req,res) => {
-  const status=['draft','open','closed','awarded'].includes(req.body.status)?req.body.status:null;
-  if(!status)return res.status(400).json({error:'Invalid bursary status.'});
-  if(status==='open'){
-    const check=await pool.query('SELECT provider_id,external_url,closes_at,opens_at FROM bursaries WHERE id=$1',[req.params.id]);
-    if(!check.rowCount)return res.status(404).json({error:'Bursary not found.'});
-    const b=check.rows[0];
-    if(!b.provider_id||!b.external_url||!b.closes_at)return res.status(400).json({error:'Before publishing, add a named provider, official application URL and closing date.'});
-    if(new Date(b.closes_at)<new Date(new Date().toISOString().slice(0,10)))return res.status(400).json({error:'The closing date has already passed.'});
-    if(b.opens_at&&new Date(b.opens_at)>new Date(new Date().toISOString().slice(0,10)))return res.status(400).json({error:'This opportunity has not opened yet.'});
+  const duplicate = await pool.query("SELECT id FROM enrolments WHERE student_id=$1 AND course_id=$2 AND status IN ('active','completed') LIMIT 1",[d.student_id,d.course_id]);
+  if (duplicate.rowCount) return res.status(409).json({error:'This learner already has an active or completed enrolment for the selected programme.'});
+  if (d.admission_application_id) {
+    const application = await pool.query('SELECT id,student_id,course_id,status FROM admissions_applications WHERE id=$1',[d.admission_application_id]);
+    if (!application.rowCount) return res.status(404).json({error:'The selected admissions application was not found.'});
+    const a=application.rows[0];
+    if (String(a.student_id)!==String(d.student_id) || String(a.course_id)!==String(d.course_id)) return res.status(409).json({error:'The linked admissions application must belong to the selected learner and programme.'});
+    if (!['accepted','enrolled'].includes(a.status)) return res.status(409).json({error:'Only an accepted admissions application can be converted into an enrolment.'});
   }
-  const q=await pool.query("UPDATE bursaries SET status=$2,verified_at=CASE WHEN $2='open' THEN NOW() ELSE verified_at END,verified_by=CASE WHEN $2='open' THEN $3 ELSE verified_by END,updated_at=NOW() WHERE id=$1 RETURNING *",[req.params.id,status,req.user.id]);
-  if(!q.rowCount)return res.status(404).json({error:'Bursary not found.'});
-  await audit(req.user.id,'bursary.status_changed','bursary',req.params.id,{status});
-  res.json({bursary:q.rows[0]});
-}));
-app.get('/api/admin/bursary-applications', auth, roles('administrator','finance'), wrap(async (req,res) => {
-  const q=await pool.query('SELECT ba.*,b.title bursary_title,u.full_name student_name,u.email FROM bursary_applications ba JOIN bursaries b ON b.id=ba.bursary_id JOIN users u ON u.id=ba.student_id ORDER BY ba.created_at DESC');
-  res.json({applications:q.rows});
-}));
-app.patch('/api/admin/bursary-applications/:id', auth, roles('administrator'), wrap(async (req,res) => {
-  if(!['screening','shortlisted','approved','declined','waitlisted'].includes(req.body.status))return res.status(400).json({error:'Invalid review status.'});
-  const q=await pool.query('UPDATE bursary_applications SET status=$2,reviewer_notes=$3,updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,req.body.status,req.body.reviewer_notes||null]);
-  if(!q.rowCount)return res.status(404).json({error:'Application not found.'});
-  await audit(req.user.id,'bursary_application.reviewed','bursary_application',req.params.id,{status:req.body.status});
-  res.json({application:q.rows[0]});
-}));
-
-app.post('/api/admin/attendance/sessions', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
-  const p=z.object({course_id:z.coerce.number().int().positive(),session_date:z.string(),cohort:z.string().optional(),topic:z.string().optional()}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid session details.'});
-  const d=p.data;
-  const q=await pool.query('INSERT INTO attendance_sessions(course_id,session_date,cohort,topic,facilitator_id) VALUES($1,$2,$3,$4,$5) RETURNING *',[d.course_id,d.session_date,d.cohort||null,d.topic||null,req.user.id]);
-  await audit(req.user.id,'attendance_session.created','attendance_session',q.rows[0].id,{course_id:d.course_id,session_date:d.session_date});
-  res.status(201).json({session:q.rows[0]});
-}));
-app.post('/api/admin/attendance/sessions/:id/records', auth, roles('administrator','facilitator'), wrap(async (req,res) => {
-  if(!Array.isArray(req.body.records)||!req.body.records.length||req.body.records.length>200)return res.status(400).json({error:'Provide up to 200 attendance records.'});
   const client=await pool.connect();
+  let enrolment;
   try {
     await client.query('BEGIN');
-    for(const record of req.body.records) {
-      if(!['present','absent','late','excused'].includes(record.status))throw new Error('Invalid attendance status.');
-      await client.query('INSERT INTO attendance_records(session_id,student_id,status,notes) VALUES($1,$2,$3,$4) ON CONFLICT(session_id,student_id) DO UPDATE SET status=EXCLUDED.status,notes=EXCLUDED.notes',[req.params.id,record.student_id,record.status,record.notes||null]);
-    }
+    const q = await client.query('INSERT INTO enrolments(student_id,course_id,admission_application_id,cohort,start_date,expected_end_date) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [d.student_id,d.course_id,d.admission_application_id||null,d.cohort || null,d.start_date || null,d.expected_end_date || null]);
+    enrolment=q.rows[0];
+    if(d.admission_application_id) await client.query("UPDATE admissions_applications SET status='enrolled',updated_at=NOW() WHERE id=$1",[d.admission_application_id]);
     await client.query('COMMIT');
-    await audit(req.user.id,'attendance.records_saved','attendance_session',req.params.id,{record_count:req.body.records.length});
-    res.json({message:'Attendance saved.',count:req.body.records.length});
-  } catch(error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-}));
-app.get('/api/admin/attendance/sessions', auth, roles('administrator','facilitator'), wrap(async(req,res)=>{
-  const q=await pool.query('SELECT s.*,c.title course_title,COUNT(ar.id)::int recorded FROM attendance_sessions s JOIN courses c ON c.id=s.course_id LEFT JOIN attendance_records ar ON ar.session_id=s.id GROUP BY s.id,c.title ORDER BY s.session_date DESC');
-  res.json({sessions:q.rows});
-}));
-app.post('/api/admin/assessments', auth, roles('administrator','assessor'), wrap(async(req,res)=>{
-  const p=z.object({course_id:z.coerce.number().int().positive(),title:z.string().min(3),description:z.string().optional(),due_date:z.string().optional(),max_mark:z.coerce.number().positive().default(100)}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid assessment details.'});
-  const d=p.data;
-  const q=await pool.query('INSERT INTO assessments(course_id,title,description,due_date,assessor_id,max_mark) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[d.course_id,d.title,d.description||null,d.due_date||null,req.user.id,d.max_mark]);
-  await audit(req.user.id,'assessment.created','assessment',q.rows[0].id,{course_id:d.course_id});
-  res.status(201).json({assessment:q.rows[0]});
-}));
-app.post('/api/admin/assessments/:id/results', auth, roles('administrator','assessor'), wrap(async(req,res)=>{
-  const p=z.object({student_id:z.coerce.number().int().positive(),mark:z.coerce.number().nonnegative(),feedback:z.string().max(4000).optional()}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid assessment result.'});
-  const a=await pool.query('SELECT max_mark FROM assessments WHERE id=$1',[req.params.id]);
-  if(!a.rowCount||p.data.mark>Number(a.rows[0].max_mark))return res.status(400).json({error:'Assessment not found or mark exceeds maximum.'});
-  const q=await pool.query("INSERT INTO assessment_results(assessment_id,student_id,mark,feedback,status,marked_by) VALUES($1,$2,$3,$4,'marked',$5) ON CONFLICT(assessment_id,student_id) DO UPDATE SET mark=EXCLUDED.mark,feedback=EXCLUDED.feedback,status='marked',marked_by=EXCLUDED.marked_by,updated_at=NOW() RETURNING *",[req.params.id,p.data.student_id,p.data.mark,p.data.feedback||null,req.user.id]);
-  await audit(req.user.id,'assessment.result_saved','assessment_result',q.rows[0].id,{assessment_id:req.params.id,student_id:p.data.student_id,mark:p.data.mark});
-  res.json({result:q.rows[0]});
-}));
-app.get('/api/admin/assessments', auth, roles('administrator','assessor','facilitator'), wrap(async(req,res)=>{
-  const q=await pool.query('SELECT a.*,c.title course_title FROM assessments a JOIN courses c ON c.id=a.course_id ORDER BY a.created_at DESC');
-  res.json({assessments:q.rows});
-}));
-app.post('/api/admin/certificates', auth, roles('administrator'), wrap(async(req,res)=>{
-  const p=z.object({student_id:z.coerce.number().int().positive(),course_id:z.coerce.number().int().positive(),result:z.string().optional(),expiry_date:z.string().optional()}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid certificate details.'});
-  const completed=await pool.query("SELECT id FROM enrolments WHERE student_id=$1 AND course_id=$2 AND status='completed' LIMIT 1",[p.data.student_id,p.data.course_id]);
-  if(!completed.rowCount)return res.status(409).json({error:'A certificate can only be issued after a completed enrolment is recorded for this learner and programme.'});
-  const number=ref('LGS-CERT'),code=crypto.randomBytes(18).toString('hex');
-  const q=await pool.query('INSERT INTO certificates(certificate_number,verification_code,student_id,course_id,result,expiry_date) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',[number,code,p.data.student_id,p.data.course_id,p.data.result||null,p.data.expiry_date||null]);
-  await audit(req.user.id,'certificate.issued','certificate',q.rows[0].id);
-  res.status(201).json({certificate:q.rows[0],verificationUrl:(process.env.PUBLIC_APP_URL||'')+'/verify/'+code});
-}));
-app.get('/api/admin/invoices', auth, roles('administrator','finance'), wrap(async(req,res)=>{
-  const q=await pool.query("SELECT i.*,u.full_name student_name,u.email,a.reference application_reference,a.applicant_name,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.invoice_id=i.id AND p.status='recorded'),0) paid_amount FROM invoices i LEFT JOIN users u ON u.id=i.student_id LEFT JOIN admissions_applications a ON a.id=i.admission_application_id ORDER BY i.created_at DESC");
-  res.json({invoices:q.rows});
-}));
-app.post('/api/admin/invoices', auth, roles('administrator','finance'), wrap(async(req,res)=>{
-  const p=z.object({student_id:z.coerce.number().int().positive(),description:z.string().min(3),amount:z.coerce.number().positive(),due_date:z.string().optional()}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid invoice details.'});
-  const q=await pool.query('INSERT INTO invoices(invoice_number,student_id,description,amount,due_date) VALUES($1,$2,$3,$4,$5) RETURNING *',[ref('INV'),p.data.student_id,p.data.description,p.data.amount,p.data.due_date||null]);
-  await audit(req.user.id,'invoice.created','invoice',q.rows[0].id,{amount:p.data.amount,student_id:p.data.student_id});
-  res.status(201).json({invoice:q.rows[0]});
-}));
-app.post('/api/admin/invoices/:id/payments', auth, roles('administrator','finance'), wrap(async(req,res)=>{
-  const p=z.object({amount:z.coerce.number().positive(),method:z.string().max(60).optional(),provider_reference:z.string().max(120).optional()}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid payment record.'});
-  const client=await pool.connect();
-  try{
-    await client.query('BEGIN');
-    const invoice=await client.query('SELECT id,amount,status,admission_application_id FROM invoices WHERE id=$1 FOR UPDATE',[req.params.id]);
-    if(!invoice.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Invoice not found.'});}
-    if(['paid','cancelled'].includes(invoice.rows[0].status)){await client.query('ROLLBACK');return res.status(409).json({error:'This invoice is already paid or cancelled.'});}
-    const totalBefore=await client.query("SELECT COALESCE(SUM(amount),0) paid FROM payments WHERE invoice_id=$1 AND status='recorded'",[req.params.id]);
-    const outstanding=Number(invoice.rows[0].amount)-Number(totalBefore.rows[0].paid);
-    if(p.data.amount>outstanding+0.001){await client.query('ROLLBACK');return res.status(400).json({error:'The payment exceeds the outstanding invoice balance of R'+outstanding.toFixed(2)+'.'});}
-    const payment=await client.query('INSERT INTO payments(invoice_id,amount,method,provider_reference,recorded_by) VALUES($1,$2,$3,$4,$5) RETURNING *',[req.params.id,p.data.amount,p.data.method||null,p.data.provider_reference||null,req.user.id]);
-    const total=Number(totalBefore.rows[0].paid)+p.data.amount;
-    const nextStatus=total+0.001>=Number(invoice.rows[0].amount)?'paid':'part_paid';
-    await client.query('UPDATE invoices SET status=$2 WHERE id=$1',[req.params.id,nextStatus]);
-    if(nextStatus==='paid'&&invoice.rows[0].admission_application_id){
-      await client.query("UPDATE admissions_applications SET status='received',updated_at=NOW() WHERE id=$1 AND status='awaiting_application_fee'",[invoice.rows[0].admission_application_id]);
-    }
-    await client.query('COMMIT');
-    await audit(req.user.id,'invoice.payment_recorded','invoice',req.params.id,{amount:p.data.amount,method:p.data.method||null,status:nextStatus});
-    res.status(201).json({payment:payment.rows[0],invoice_status:nextStatus,application_released:nextStatus==='paid'&&Boolean(invoice.rows[0].admission_application_id)});
-  }catch(error){await client.query('ROLLBACK');throw error;}
-  finally{client.release();}
-}));
-
-app.post('/api/admin/announcements', auth, roles('administrator'), wrap(async(req,res)=>{
-  const p=z.object({title:z.string().min(3),body:z.string().min(5),audience:z.string().default('all'),published:z.boolean().default(false)}).safeParse(req.body);
-  if(!p.success)return res.status(400).json({error:'Invalid announcement.'});
-  const q=await pool.query('INSERT INTO announcements(title,body,audience,published,created_by) VALUES($1,$2,$3,$4,$5) RETURNING *',[p.data.title,p.data.body,p.data.audience,p.data.published,req.user.id]);
-  await audit(req.user.id,'announcement.created','announcement',q.rows[0].id,{audience:p.data.audience});
-  res.status(201).json({announcement:q.rows[0]});
-}));
-app.get('/api/announcements', auth, wrap(async(req,res)=>{
-  const q=await pool.query("SELECT title,body,created_at FROM announcements WHERE published=TRUE AND (audience='all' OR audience=$1) ORDER BY created_at DESC LIMIT 50",[req.user.role]);
-  res.json({announcements:q.rows});
-}));
-
-
-
-// ---- System administration: learner records, delivery, quality and operations ----
-app.get('/api/admin/students', auth, roles('administrator','facilitator','assessor','finance'), wrap(async (req,res) => {
-  if (req.user.role === 'finance') {
-    const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.is_active,u.created_at,sp.student_number
-      FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id
-      WHERE u.role='student' ORDER BY u.created_at DESC LIMIT 1000`);
-    return res.json({students:q.rows});
-  }
-  const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.role,u.is_active,u.created_at,
-    sp.student_number,sp.id_number,sp.date_of_birth,sp.gender,sp.address,sp.province,sp.municipality,
-    sp.nationality,sp.highest_qualification,sp.employment_status,sp.emergency_contact_name,
-    sp.emergency_contact_phone,sp.previous_training,sp.support_needs,sp.profile_complete,
-    (SELECT COUNT(*)::int FROM enrolments e WHERE e.student_id=u.id AND e.status='active') active_enrolments
-    FROM users u LEFT JOIN student_profiles sp ON sp.user_id=u.id
-    WHERE u.role='student' ORDER BY u.created_at DESC LIMIT 1000`);
-  res.json({students:q.rows});
-}));
-app.get('/api/admin/enrolments', auth, roles('administrator','facilitator','finance'), wrap(async (req,res) => {
-  const q=await pool.query(`SELECT e.*,u.full_name student_name,u.email student_email,sp.student_number,
-    c.title course_title,c.code course_code,a.reference admission_reference
-    FROM enrolments e JOIN users u ON u.id=e.student_id JOIN courses c ON c.id=e.course_id
-    LEFT JOIN student_profiles sp ON sp.user_id=u.id
-    LEFT JOIN admissions_applications a ON a.id=e.admission_application_id
-    ORDER BY e.created_at DESC`);
-  res.json({enrolments:q.rows});
+  } catch(error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+  await audit(req.user.id, 'enrolment.created', 'enrolment', enrolment.id,{admission_application_id:d.admission_application_id||null});
+  res.status(201).json({ enrolment });
 }));
 app.patch('/api/admin/enrolments/:id', auth, roles('administrator','facilitator'), wrap(async(req,res) => {
   const p=z.object({status:z.enum(['active','completed','withdrawn','deferred']),cohort:z.string().max(100).optional()}).safeParse(req.body);
