@@ -885,6 +885,30 @@ app.get('/api/admin/users', auth, roles('administrator'), wrap(async (req, res) 
   const q = await pool.query('SELECT id,full_name,email,phone,role,is_active,created_at FROM users ORDER BY created_at DESC LIMIT 500');
   res.json({ users: q.rows });
 }));
+app.post('/api/admin/users', auth, roles('administrator'), wrap(async (req, res) => {
+  const parsed = z.object({
+    full_name: z.string().min(2).max(120),
+    email: z.string().email(),
+    phone: z.string().max(30).optional().default(''),
+    password: z.string().min(12).max(128),
+    role: z.literal('administrator')
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a name, valid email, password of at least 12 characters and administrator role.' });
+  const d = parsed.data;
+  const passwordHash = await bcrypt.hash(d.password, 12);
+  try {
+    const q = await pool.query(
+      "INSERT INTO users(full_name,email,phone,password_hash,role) VALUES($1,$2,$3,$4,'administrator') RETURNING id,full_name,email,phone,role,is_active,created_at",
+      [d.full_name, emailClean(d.email), d.phone || null, passwordHash]
+    );
+    await pool.query('INSERT INTO student_profiles(user_id) VALUES($1) ON CONFLICT DO NOTHING', [q.rows[0].id]);
+    await audit(req.user.id, 'administrator.created', 'user', q.rows[0].id, { email: q.rows[0].email });
+    res.status(201).json({ user: q.rows[0], message: 'Administrator account created.' });
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'An account with this email already exists.' });
+    throw error;
+  }
+}));
 app.patch('/api/admin/users/:id', auth, roles('administrator'), wrap(async (req, res) => {
   const parsed = z.object({ role: z.enum(['student','facilitator','assessor','administrator','finance','employer']).optional(), is_active: z.boolean().optional() }).safeParse(req.body);
   if (!parsed.success || Object.keys(parsed.data || {}).length === 0) return res.status(400).json({ error: 'Provide a valid account change.' });
