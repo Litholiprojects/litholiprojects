@@ -1183,7 +1183,7 @@ app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, sta
     upstream.searchParams.set('limit', String(Math.min(500, Math.max(1, Number.parseInt(req.query.limit,10) || 500))));
     const response = await fetch(upstream, {
       headers: { Accept: 'application/json', 'User-Agent': 'LitholiGlobalSparkCentre/1.0 (Makwande Careers integration)' },
-      signal: AbortSignal.timeout(12000)
+      signal: AbortSignal.timeout(25000)
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) return res.status(502).json({ error: 'Makwande Careers job service returned an unavailable response.' });
@@ -1195,6 +1195,10 @@ app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, sta
       selected_country_name: 'South Africa',
       configured_sources: Array.isArray(payload.configured_sources) ? payload.configured_sources : [],
       partner_sources: Array.isArray(payload.partner_sources) ? payload.partner_sources : [],
+      unavailable_sources: Array.isArray(payload.unavailable_sources) ? payload.unavailable_sources : [],
+      job_categories: Array.isArray(payload.job_categories) ? payload.job_categories : [],
+      capacity: Number(payload.capacity || 500),
+      page: Number(payload.page || 1),
       source: 'Makwande Careers'
     });
   } catch (error) {
