@@ -1168,7 +1168,8 @@ app.get('/api/admin/audit-logs', auth, roles('administrator'), wrap(async(req,re
 }));
 
 app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false }), async (req,res) => {
-  const configuredBase = String(process.env.MAKWANDE_CAREERS_API_URL || '').trim().replace(/\\/$/, '');
+  let configuredBase = String(process.env.MAKWANDE_CAREERS_API_URL || '').trim();
+  while (configuredBase.endsWith('/')) configuredBase = configuredBase.slice(0, -1);
   if (!configuredBase) return res.status(503).json({ error: 'Makwande Careers job feed is not configured yet.' });
   let upstream;
   try {
