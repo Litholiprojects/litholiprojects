@@ -1180,7 +1180,7 @@ app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, sta
     }
     upstream.searchParams.set('country', 'za');
     upstream.searchParams.set('fast', 'true');
-    upstream.searchParams.set('limit', String(Math.min(100, Math.max(1, Number.parseInt(req.query.limit,10) || 50))));
+    upstream.searchParams.set('limit', String(Math.min(500, Math.max(1, Number.parseInt(req.query.limit,10) || 500))));
     const response = await fetch(upstream, {
       headers: { Accept: 'application/json', 'User-Agent': 'LitholiGlobalSparkCentre/1.0 (Makwande Careers integration)' },
       signal: AbortSignal.timeout(12000)
