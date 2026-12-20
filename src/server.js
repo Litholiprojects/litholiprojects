@@ -1167,6 +1167,25 @@ app.get('/api/admin/audit-logs', auth, roles('administrator'), wrap(async(req,re
   res.json({logs:q.rows});
 }));
 
+app.get('/api/careers/markets', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false }), async (req,res) => {
+  let configuredBase = String(process.env.MAKWANDE_CAREERS_API_URL || '').trim();
+  while (configuredBase.endsWith('/')) configuredBase = configuredBase.slice(0, -1);
+  if (!configuredBase) return res.status(503).json({ error: 'Makwande Careers job feed is not configured yet.' });
+  try {
+    const base = configuredBase.endsWith('/api') ? configuredBase : configuredBase + '/api';
+    const response = await fetch(new URL(base + '/external-jobs/markets'), {
+      headers: { Accept: 'application/json', 'User-Agent': 'LitholiGlobalSparkCentre/1.0 (Makwande Careers integration)' },
+      signal: AbortSignal.timeout(15000)
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) return res.status(502).json({ error: 'Makwande Careers market directory is unavailable.' });
+    res.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+    return res.json(payload);
+  } catch (error) {
+    console.error('Makwande Careers market directory request failed:', error.name || 'Error');
+    return res.status(502).json({ error: 'Unable to load supported countries from Makwande Careers.' });
+  }
+});
 app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false }), async (req,res) => {
   let configuredBase = String(process.env.MAKWANDE_CAREERS_API_URL || '').trim();
   while (configuredBase.endsWith('/')) configuredBase = configuredBase.slice(0, -1);
@@ -1178,7 +1197,6 @@ app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, sta
     for (const key of ['search','country','location','workplace','sector','level','category','professional_sector','fast','page','limit']) {
       if (req.query[key] != null) upstream.searchParams.set(key, String(req.query[key]).slice(0, 160));
     }
-    upstream.searchParams.set('country', 'za');
     upstream.searchParams.set('fast', 'true');
     upstream.searchParams.set('limit', String(Math.min(500, Math.max(1, Number.parseInt(req.query.limit,10) || 500))));
     const response = await fetch(upstream, {
