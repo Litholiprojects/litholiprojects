@@ -1167,6 +1167,40 @@ app.get('/api/admin/audit-logs', auth, roles('administrator'), wrap(async(req,re
   res.json({logs:q.rows});
 }));
 
+app.get('/api/careers/jobs', rateLimit({ windowMs: 5 * 60 * 1000, limit: 40, standardHeaders: true, legacyHeaders: false }), async (req,res) => {
+  const configuredBase = String(process.env.MAKWANDE_CAREERS_API_URL || '').trim().replace(/\\/$/, '');
+  if (!configuredBase) return res.status(503).json({ error: 'Makwande Careers job feed is not configured yet.' });
+  let upstream;
+  try {
+    const base = configuredBase.endsWith('/api') ? configuredBase : configuredBase + '/api';
+    upstream = new URL(base + '/external-jobs');
+    for (const key of ['search','country','location','workplace','sector','level','category','professional_sector','fast','page','limit']) {
+      if (req.query[key] != null) upstream.searchParams.set(key, String(req.query[key]).slice(0, 160));
+    }
+    upstream.searchParams.set('country', 'za');
+    upstream.searchParams.set('fast', 'true');
+    upstream.searchParams.set('limit', String(Math.min(100, Math.max(1, Number.parseInt(req.query.limit,10) || 50))));
+    const response = await fetch(upstream, {
+      headers: { Accept: 'application/json', 'User-Agent': 'LitholiGlobalSparkCentre/1.0 (Makwande Careers integration)' },
+      signal: AbortSignal.timeout(12000)
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) return res.status(502).json({ error: 'Makwande Careers job service returned an unavailable response.' });
+    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=120');
+    return res.json({
+      jobs: Array.isArray(payload.jobs) ? payload.jobs : [],
+      count: Number(payload.count || 0),
+      selected_country: 'za',
+      selected_country_name: 'South Africa',
+      configured_sources: Array.isArray(payload.configured_sources) ? payload.configured_sources : [],
+      partner_sources: Array.isArray(payload.partner_sources) ? payload.partner_sources : [],
+      source: 'Makwande Careers'
+    });
+  } catch (error) {
+    console.error('Makwande Careers job feed request failed:', error.name || 'Error');
+    return res.status(502).json({ error: 'The Makwande Careers job feed is temporarily unavailable. Please try again shortly.' });
+  }
+});
 app.use((req,res)=>res.status(404).json({error:'API endpoint not found.'}));
 app.use((error,req,res,next)=>{
   console.error(error);
