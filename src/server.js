@@ -146,37 +146,6 @@ const audit = (actor, action, entity, id, metadata) => pool.query(
   [actor, action, entity, String(id || ''), JSON.stringify(metadata || {})]
 );
 
-// Idempotent admissions-to-registration workflow storage. Existing learner and finance records remain intact.
-pool.query(`
-  CREATE TABLE IF NOT EXISTS registration_fee_settings (
-    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id=1),
-    amount NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (amount >= 0),
-    currency TEXT NOT NULL DEFAULT 'ZAR',
-    updated_by BIGINT REFERENCES users(id),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  );
-  INSERT INTO registration_fee_settings(id,amount) VALUES(1,0) ON CONFLICT(id) DO NOTHING;
-  CREATE TABLE IF NOT EXISTS registration_records (
-    id BIGSERIAL PRIMARY KEY,
-    admission_application_id BIGINT NOT NULL UNIQUE REFERENCES admissions_applications(id) ON DELETE RESTRICT,
-    student_id BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-    registration_reference TEXT NOT NULL UNIQUE,
-    invoice_number TEXT NOT NULL UNIQUE,
-    fee_amount NUMERIC(12,2) NOT NULL CHECK(fee_amount >= 0),
-    payment_status TEXT NOT NULL DEFAULT 'pending' CHECK(payment_status IN ('pending','paid')),
-    registration_status TEXT NOT NULL DEFAULT 'awaiting_payment' CHECK(registration_status IN ('awaiting_payment','registered')),
-    academic_year INTEGER NOT NULL,
-    cohort TEXT,
-    registered_at TIMESTAMPTZ,
-    verified_by BIGINT REFERENCES users(id),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  );
-  CREATE TABLE IF NOT EXISTS student_number_sequence (
-    academic_year INTEGER PRIMARY KEY,
-    last_value BIGINT NOT NULL DEFAULT 0
-  );
-`).catch(error => { console.error('Registration workflow database initialisation failed:', error); process.exit(1); });
-
 app.get('/api/health', wrap(async (req, res) => {
   await pool.query('SELECT 1');
   res.json({ status: 'ok', service: 'Litholi Global Spark Centre API', timestamp: new Date().toISOString() });
@@ -1339,6 +1308,36 @@ app.use((error,req,res,next)=>{
 });
 (async()=>{
   try {
+pool.query(`
+  CREATE TABLE IF NOT EXISTS registration_fee_settings (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id=1),
+    amount NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (amount >= 0),
+    currency TEXT NOT NULL DEFAULT 'ZAR',
+    updated_by BIGINT REFERENCES users(id),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  INSERT INTO registration_fee_settings(id,amount) VALUES(1,0) ON CONFLICT(id) DO NOTHING;
+  CREATE TABLE IF NOT EXISTS registration_records (
+    id BIGSERIAL PRIMARY KEY,
+    admission_application_id BIGINT NOT NULL UNIQUE REFERENCES admissions_applications(id) ON DELETE RESTRICT,
+    student_id BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    registration_reference TEXT NOT NULL UNIQUE,
+    invoice_number TEXT NOT NULL UNIQUE,
+    fee_amount NUMERIC(12,2) NOT NULL CHECK(fee_amount >= 0),
+    payment_status TEXT NOT NULL DEFAULT 'pending' CHECK(payment_status IN ('pending','paid')),
+    registration_status TEXT NOT NULL DEFAULT 'awaiting_payment' CHECK(registration_status IN ('awaiting_payment','registered')),
+    academic_year INTEGER NOT NULL,
+    cohort TEXT,
+    registered_at TIMESTAMPTZ,
+    verified_by BIGINT REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  CREATE TABLE IF NOT EXISTS student_number_sequence (
+    academic_year INTEGER PRIMARY KEY,
+    last_value BIGINT NOT NULL DEFAULT 0
+  );
+`).catch(error => { console.error('Registration workflow database initialisation failed:', error); process.exit(1); });
+
     await pool.query('SELECT 1');
     const securityCategory = await pool.query(
       "INSERT INTO course_categories(name,description) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET description=EXCLUDED.description RETURNING id",
