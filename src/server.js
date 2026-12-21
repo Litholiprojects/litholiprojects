@@ -1156,10 +1156,10 @@ app.patch('/api/admin/certificates/:id', auth, roles('administrator'), wrap(asyn
   res.json({certificate:q.rows[0]});
 }));
 app.patch('/api/admin/courses/:id', auth, roles('administrator'), wrap(async(req,res) => {
-  const p=z.object({is_published:z.boolean().optional(),accreditation_status:z.string().max(100).optional(),accrediting_body:z.string().max(160).optional(),duration:z.string().max(100).optional()}).safeParse(req.body);
+  const p=z.object({is_published:z.boolean().optional(),accreditation_status:z.string().max(100).optional(),accrediting_body:z.string().max(160).optional(),duration:z.string().max(100).optional(),indicative_fee:z.coerce.number().nonnegative().max(10000000).nullable().optional()}).safeParse(req.body);
   if(!p.success||Object.keys(p.data||{}).length===0)return res.status(400).json({error:'Provide a valid programme update.'});
   const d=p.data;
-  const q=await pool.query('UPDATE courses SET is_published=COALESCE($2,is_published),accreditation_status=COALESCE($3,accreditation_status),accrediting_body=COALESCE($4,accrediting_body),duration=COALESCE($5,duration),updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,d.is_published??null,d.accreditation_status??null,d.accrediting_body??null,d.duration??null]);
+  const q=await pool.query('UPDATE courses SET is_published=COALESCE($2,is_published),accreditation_status=COALESCE($3,accreditation_status),accrediting_body=COALESCE($4,accrediting_body),duration=COALESCE($5,duration),indicative_fee=COALESCE($6,indicative_fee),updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,d.is_published??null,d.accreditation_status??null,d.accrediting_body??null,d.duration??null,d.indicative_fee??null]);
   if(!q.rowCount)return res.status(404).json({error:'Programme not found.'});
   await audit(req.user.id,'course.updated','course',req.params.id,d);
   res.json({course:q.rows[0]});
