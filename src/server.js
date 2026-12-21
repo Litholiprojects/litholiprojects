@@ -32,6 +32,13 @@ const cvMultipartParser = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 80, fieldSize: 30000 }
 });
+const uploadCv = (req, res, next) => cvMultipartParser.single('cv')(req, res, error => {
+  if (!error) return next();
+  if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'Your CV must be 8 MB or smaller.' });
+  }
+  return res.status(400).json({ error: 'Upload one CV only. Accepted formats are PDF, DOC or DOCX.' });
+});
 const learnerApplicationParser = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024, files: 9, fields: 100, fieldSize: 30000 }
