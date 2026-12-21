@@ -1308,7 +1308,7 @@ app.use((error,req,res,next)=>{
 });
 (async()=>{
   try {
-pool.query(`
+await pool.query(`
   CREATE TABLE IF NOT EXISTS registration_fee_settings (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id=1),
     amount NUMERIC(12,2) NOT NULL DEFAULT 1500 CHECK (amount >= 0),
@@ -1337,7 +1337,7 @@ pool.query(`
     academic_year INTEGER PRIMARY KEY,
     last_value BIGINT NOT NULL DEFAULT 0
   );
-`).catch(error => { console.error('Registration workflow database initialisation failed:', error); process.exit(1); });
+`);
 
     await pool.query('SELECT 1');
     const securityCategory = await pool.query(
