@@ -1311,12 +1311,13 @@ app.use((error,req,res,next)=>{
 pool.query(`
   CREATE TABLE IF NOT EXISTS registration_fee_settings (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id=1),
-    amount NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (amount >= 0),
+    amount NUMERIC(12,2) NOT NULL DEFAULT 1500 CHECK (amount >= 0),
     currency TEXT NOT NULL DEFAULT 'ZAR',
     updated_by BIGINT REFERENCES users(id),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
-  INSERT INTO registration_fee_settings(id,amount) VALUES(1,0) ON CONFLICT(id) DO NOTHING;
+  INSERT INTO registration_fee_settings(id,amount) VALUES(1,1500) ON CONFLICT(id) DO NOTHING;
+  UPDATE registration_fee_settings SET amount=1500 WHERE id=1 AND amount=0;
   CREATE TABLE IF NOT EXISTS registration_records (
     id BIGSERIAL PRIMARY KEY,
     admission_application_id BIGINT NOT NULL UNIQUE REFERENCES admissions_applications(id) ON DELETE RESTRICT,
