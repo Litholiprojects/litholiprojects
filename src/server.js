@@ -960,6 +960,82 @@ app.patch('/api/admin/admissions/:id', auth, roles('administrator','facilitator'
   await audit(req.user.id, 'admission.reviewed', 'admission', req.params.id, { status: req.body.status });
   res.json({ application: q.rows[0] });
 }));
+// Registration workflow: a separate fee, verified payment, institutional student number and enrolment.
+app.get('/api/admin/registration-settings', auth, roles('administrator','finance'), wrap(async(req,res) => {
+  const q=await pool.query('SELECT amount,currency,updated_at FROM registration_fee_settings WHERE id=1');
+  res.json({settings:q.rows[0]});
+}));
+app.patch('/api/admin/registration-settings', auth, roles('administrator'), wrap(async(req,res) => {
+  const p=z.object({amount:z.coerce.number().min(0).max(100000),currency:z.literal('ZAR')}).safeParse(req.body);
+  if(!p.success)return res.status(400).json({error:'Enter a valid registration fee in ZAR.'});
+  const q=await pool.query('UPDATE registration_fee_settings SET amount=$1,currency=$2,updated_by=$3,updated_at=NOW() WHERE id=1 RETURNING amount,currency,updated_at',[p.data.amount,p.data.currency,req.user.id]);
+  await audit(req.user.id,'registration_fee.updated','registration_fee','1',{amount:p.data.amount,currency:p.data.currency});
+  res.json({settings:q.rows[0]});
+}));
+app.get('/api/admin/registrations', auth, roles('administrator','finance','facilitator'), wrap(async(req,res) => {
+  const q=await pool.query(`SELECT r.*,a.reference admission_reference,a.applicant_name,a.email,a.phone,c.title course_title,c.code course_code,
+    u.full_name student_name,sp.student_number
+    FROM registration_records r JOIN admissions_applications a ON a.id=r.admission_application_id
+    JOIN users u ON u.id=r.student_id LEFT JOIN student_profiles sp ON sp.user_id=u.id
+    JOIN courses c ON c.id=a.course_id ORDER BY r.created_at DESC`);
+  const settings=await pool.query('SELECT amount,currency FROM registration_fee_settings WHERE id=1');
+  res.json({registrations:q.rows,settings:settings.rows[0]});
+}));
+app.post('/api/admin/registrations/:applicationId/issue-invoice', auth, roles('administrator'), wrap(async(req,res) => {
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const a=await client.query(`SELECT id,student_id,course_id,status FROM admissions_applications WHERE id=$1 FOR UPDATE`,[req.params.applicationId]);
+    if(!a.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Admission application not found.'});}
+    if(a.rows[0].status!=='accepted'){await client.query('ROLLBACK');return res.status(409).json({error:'Only an accepted applicant can receive a registration invoice.'});}
+    if(!a.rows[0].student_id){await client.query('ROLLBACK');return res.status(409).json({error:'The applicant must complete account registration before formal registration.'});}
+    const existing=await client.query('SELECT * FROM registration_records WHERE admission_application_id=$1',[req.params.applicationId]);
+    if(existing.rowCount){await client.query('COMMIT');return res.json({registration:existing.rows[0],message:'Registration invoice already exists.'});}
+    const fee=await client.query('SELECT amount FROM registration_fee_settings WHERE id=1');
+    const amount=Number(fee.rows[0]?.amount||0);
+    if(amount<=0){await client.query('ROLLBACK');return res.status(409).json({error:'Set a registration fee greater than zero before issuing invoices.'});}
+    const academicYear=new Date().getFullYear();
+    const registrationReference=ref('REG'),invoiceNumber=ref('LGS-REG-INV');
+    const created=await client.query(`INSERT INTO registration_records(admission_application_id,student_id,registration_reference,invoice_number,fee_amount,academic_year,cohort)
+      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,[a.rows[0].id,a.rows[0].student_id,registrationReference,invoiceNumber,amount,academicYear,String(academicYear)]);
+    await client.query('COMMIT');
+    await audit(req.user.id,'registration.invoice_issued','registration',created.rows[0].id,{application_id:a.rows[0].id,amount,invoice_number:invoiceNumber});
+    res.status(201).json({registration:created.rows[0]});
+  } catch(error){await client.query('ROLLBACK');if(error.code==='23505')return res.status(409).json({error:'A registration record already exists for this application.'});throw error;}
+  finally{client.release();}
+}));
+app.patch('/api/admin/registrations/:id/verify-payment', auth, roles('administrator','finance'), wrap(async(req,res) => {
+  const client=await pool.connect();
+  try{
+    await client.query('BEGIN');
+    const q=await client.query('SELECT * FROM registration_records WHERE id=$1 FOR UPDATE',[req.params.id]);
+    if(!q.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Registration record not found.'});}
+    const r=q.rows[0];
+    if(r.payment_status==='paid'&&r.registration_status==='registered'){await client.query('COMMIT');return res.json({registration:r,message:'Registration is already complete.'});}
+    const seq=await client.query(`INSERT INTO student_number_sequence(academic_year,last_value) VALUES($1,1)
+      ON CONFLICT(academic_year) DO UPDATE SET last_value=student_number_sequence.last_value+1
+      RETURNING last_value`,[r.academic_year]);
+    const studentNumber='LGS-'+r.academic_year+'-'+String(seq.rows[0].last_value).padStart(6,'0');
+    await client.query('UPDATE student_profiles SET student_number=$2,profile_complete=TRUE WHERE user_id=$1',[r.student_id,studentNumber]);
+    const app=await client.query('SELECT course_id,reference FROM admissions_applications WHERE id=$1',[r.admission_application_id]);
+    const duplicate=await client.query("SELECT id FROM enrolments WHERE student_id=$1 AND course_id=$2 AND status IN ('active','completed')",[r.student_id,app.rows[0].course_id]);
+    if(!duplicate.rowCount)await client.query("INSERT INTO enrolments(student_id,course_id,admission_application_id,cohort,start_date,status) VALUES($1,$2,$3,$4,CURRENT_DATE,'active')",[r.student_id,app.rows[0].course_id,r.admission_application_id,r.cohort||String(r.academic_year)]);
+    const updated=await client.query("UPDATE registration_records SET payment_status='paid',registration_status='registered',registered_at=COALESCE(registered_at,NOW()),verified_by=$2 WHERE id=$1 RETURNING *",[r.id,req.user.id]);
+    await client.query("UPDATE admissions_applications SET status='enrolled',updated_at=NOW() WHERE id=$1",[r.admission_application_id]);
+    await client.query('COMMIT');
+    await audit(req.user.id,'registration.payment_verified','registration',r.id,{student_number:studentNumber,invoice_number:r.invoice_number});
+    res.json({registration:updated.rows[0],student_number:studentNumber,message:'Payment verified. Student number allocated and enrolment activated.'});
+  }catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
+}));
+app.get('/api/student/proof-of-registration', auth, roles('student'), wrap(async(req,res) => {
+  const q=await pool.query(`SELECT r.registration_reference,r.invoice_number,r.fee_amount,r.academic_year,r.cohort,r.registered_at,
+    sp.student_number,u.full_name,u.email,u.phone,c.title course_title,c.code course_code,a.reference admission_reference
+    FROM registration_records r JOIN users u ON u.id=r.student_id JOIN student_profiles sp ON sp.user_id=u.id
+    JOIN admissions_applications a ON a.id=r.admission_application_id JOIN courses c ON c.id=a.course_id
+    WHERE r.student_id=$1 AND r.payment_status='paid' AND r.registration_status='registered' ORDER BY r.registered_at DESC`,[req.user.id]);
+  res.json({registrations:q.rows});
+}));
+
 app.get('/api/admin/students', auth, roles('administrator','facilitator','assessor','finance'), wrap(async(req,res) => {
   if(req.user.role==='finance'){
     const q=await pool.query(`SELECT u.id,u.full_name,u.email,u.phone,u.is_active,u.created_at,sp.student_number
@@ -1080,10 +1156,10 @@ app.patch('/api/admin/certificates/:id', auth, roles('administrator'), wrap(asyn
   res.json({certificate:q.rows[0]});
 }));
 app.patch('/api/admin/courses/:id', auth, roles('administrator'), wrap(async(req,res) => {
-  const p=z.object({is_published:z.boolean().optional(),accreditation_status:z.string().max(100).optional(),accrediting_body:z.string().max(160).optional(),duration:z.string().max(100).optional()}).safeParse(req.body);
+  const p=z.object({is_published:z.boolean().optional(),accreditation_status:z.string().max(100).optional(),accrediting_body:z.string().max(160).optional(),duration:z.string().max(100).optional(),indicative_fee:z.coerce.number().nonnegative().max(10000000).nullable().optional()}).safeParse(req.body);
   if(!p.success||Object.keys(p.data||{}).length===0)return res.status(400).json({error:'Provide a valid programme update.'});
   const d=p.data;
-  const q=await pool.query('UPDATE courses SET is_published=COALESCE($2,is_published),accreditation_status=COALESCE($3,accreditation_status),accrediting_body=COALESCE($4,accrediting_body),duration=COALESCE($5,duration),updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,d.is_published??null,d.accreditation_status??null,d.accrediting_body??null,d.duration??null]);
+  const q=await pool.query('UPDATE courses SET is_published=COALESCE($2,is_published),accreditation_status=COALESCE($3,accreditation_status),accrediting_body=COALESCE($4,accrediting_body),duration=COALESCE($5,duration),indicative_fee=COALESCE($6,indicative_fee),updated_at=NOW() WHERE id=$1 RETURNING *',[req.params.id,d.is_published??null,d.accreditation_status??null,d.accrediting_body??null,d.duration??null,d.indicative_fee??null]);
   if(!q.rowCount)return res.status(404).json({error:'Programme not found.'});
   await audit(req.user.id,'course.updated','course',req.params.id,d);
   res.json({course:q.rows[0]});
@@ -1232,6 +1308,37 @@ app.use((error,req,res,next)=>{
 });
 (async()=>{
   try {
+await pool.query(`
+  CREATE TABLE IF NOT EXISTS registration_fee_settings (
+    id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id=1),
+    amount NUMERIC(12,2) NOT NULL DEFAULT 1500 CHECK (amount >= 0),
+    currency TEXT NOT NULL DEFAULT 'ZAR',
+    updated_by BIGINT REFERENCES users(id),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  INSERT INTO registration_fee_settings(id,amount) VALUES(1,1500) ON CONFLICT(id) DO NOTHING;
+  UPDATE registration_fee_settings SET amount=1500 WHERE id=1 AND amount=0;
+  CREATE TABLE IF NOT EXISTS registration_records (
+    id BIGSERIAL PRIMARY KEY,
+    admission_application_id BIGINT NOT NULL UNIQUE REFERENCES admissions_applications(id) ON DELETE RESTRICT,
+    student_id BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    registration_reference TEXT NOT NULL UNIQUE,
+    invoice_number TEXT NOT NULL UNIQUE,
+    fee_amount NUMERIC(12,2) NOT NULL CHECK(fee_amount >= 0),
+    payment_status TEXT NOT NULL DEFAULT 'pending' CHECK(payment_status IN ('pending','paid')),
+    registration_status TEXT NOT NULL DEFAULT 'awaiting_payment' CHECK(registration_status IN ('awaiting_payment','registered')),
+    academic_year INTEGER NOT NULL,
+    cohort TEXT,
+    registered_at TIMESTAMPTZ,
+    verified_by BIGINT REFERENCES users(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  CREATE TABLE IF NOT EXISTS student_number_sequence (
+    academic_year INTEGER PRIMARY KEY,
+    last_value BIGINT NOT NULL DEFAULT 0
+  );
+`);
+
     await pool.query('SELECT 1');
     const securityCategory = await pool.query(
       "INSERT INTO course_categories(name,description) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET description=EXCLUDED.description RETURNING id",
